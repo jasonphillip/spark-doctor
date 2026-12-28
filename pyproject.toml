@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spark-doctor"
 version = "0.1.0"
-description = "Preflight diagnostics, no-sudo unified memory cache cleanup, and GPU memory leases for 1, 2, or 3+ NVIDIA DGX Sparks (GB10)."
+description = "Preflight diagnostics and GPU memory coordination for NVIDIA DGX Spark (GB10)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"

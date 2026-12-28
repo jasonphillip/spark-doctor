@@ -265,3 +265,82 @@ def test_fleet_status_defaults_to_local_host(tmp_path: Path) -> None:
     out = json.loads(p.stdout)
     assert "localhost" in out["nodes"]
     assert "active_leases" in out["nodes"]["localhost"]
+
+
+def test_status_is_strictly_read_only_and_does_not_launch_deferred_jobs(tmp_path: Path) -> None:
+    # 1. Running status on a nonexistent lease directory must not create it.
+    fresh_dir = tmp_path / "never_created"
+    env_fresh = _env(tmp_path)
+    env_fresh["SPARK_GPU_LEASE_DIR"] = str(fresh_dir)
+    p_fresh = subprocess.run(
+        [PYTHON, str(GPU_LEASE), "status"],
+        capture_output=True,
+        text=True,
+        env=env_fresh,
+        timeout=15.0,
+    )
+    assert p_fresh.returncode == 0
+    fresh_out = json.loads(p_fresh.stdout)
+    assert fresh_out["read_only"] is True
+    assert not fresh_dir.exists()
+
+    # 2. Acquire a short-TTL exclusive blocker and queue a deferred job behind it.
+    p_blk = _run(
+        tmp_path,
+        ["acquire", "--holder", "blocker", "--mode", "exclusive", "--gib", "88", "--ttl", "0.25", "--lease-id", "blk-ro"],
+    )
+    assert p_blk.returncode == 0
+
+    marker = tmp_path / "deferred_should_not_run_on_status.txt"
+    p_def = _run(
+        tmp_path,
+        [
+            "defer",
+            "--holder",
+            "embedding",
+            "--mode",
+            "shared",
+            "--gib",
+            "18",
+            "--wrap",
+            "--",
+            PYTHON,
+            "-c",
+            f"import pathlib; pathlib.Path({str(marker)!r}).write_text('launched')",
+        ],
+    )
+    assert p_def.returncode == 0
+    assert json.loads(p_def.stdout)["deferred"] is True
+
+    # Let the blocker TTL expire so the lease is stale and budget is free.
+    time.sleep(0.35)
+    lease_files_before = sorted((tmp_path / "leases").glob("*.json"))
+    deferred_files_before = sorted((tmp_path / "leases" / "deferred").glob("*.json"))
+    assert len(lease_files_before) == 1
+    assert len(deferred_files_before) == 1
+
+    # 3. status must be strictly read-only: report stale lease + queued job without reaping or launching.
+    p_st = _run(tmp_path, ["status"])
+    assert p_st.returncode == 0
+    st = json.loads(p_st.stdout)
+    assert st["read_only"] is True
+    assert st["active_leases"] == []
+    assert len(st["stale_leases"]) == 1
+    assert st["stale_leases"][0]["lease_id"] == "blk-ro"
+    assert len(st["deferred_queue"]) == 1
+    assert st["deferred_launched_now"] == []
+    assert st["reaped_now"] == []
+    assert not marker.exists()
+    assert sorted((tmp_path / "leases").glob("*.json")) == lease_files_before
+    assert sorted((tmp_path / "leases" / "deferred").glob("*.json")) == deferred_files_before
+
+    # 4. Explicit drain-deferred reaps the stale lease and launches the deferred job.
+    p_drain = _run(tmp_path, ["drain-deferred"])
+    assert p_drain.returncode == 0
+    drained = json.loads(p_drain.stdout)
+    assert len(drained["launched"]) == 1
+
+    deadline = time.time() + 4.0
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert marker.exists() and marker.read_text() == "launched"

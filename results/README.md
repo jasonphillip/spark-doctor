@@ -33,20 +33,20 @@ Generated from the CSV files in this folder by `python3 scripts/rebuild_tables.p
 
 ## Unified-memory vLLM headroom (0.78 vs 0.72) and thinking-token budgets (Dec 2026)
 
-| Model | Engine | Mem cap | Mode | NV_ERR_NO_MEMORY | MemAvailable floor (GiB) | Passed | Single tok/s | 4x tok/s |
-| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.78 | original | 1 | 18.1 | 5/6 | 81.92 | - |
-| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | original | 0 | 26.2 | 5/6 | 90.66 | 164.25 |
-| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_disabled | 0 | 26.2 | 5/6 | 94.74 | 157.12 |
-| Qwen3-Coder-Next-int4 | vLLM | 0.78 | thinking_disabled | 1 | 17.8 | 5/6 | 76.78 | 166.60 |
-| Qwen3-Coder-Next-int4 | vLLM | 0.72 | thinking_disabled | 0 | 25.5 | 4/6 | 77.88 | 161.21 |
-| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | original_1200cap | 0 | 26.0 | 1/6 | 142.63 | 233.67 |
-| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_enabled_4096cap | 0 | 26.0 | 4/6 | 141.84 | 239.96 |
-| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | 4/6 | 152.81 | 205.61 |
-| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | original_1200cap | 0 | 26.0 | 2/6 | 165.45 | 189.31 |
-| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_enabled_4096cap | 0 | 26.0 | 5/6 | 196.25 | 186.86 |
-| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | 4/6 | 239.07 | 162.01 |
-| Qwen4-35B-A3B Q4_K_M + MTP | llama-swap | n/a | thinking_disabled | 0 | 63.3 | 5/6 | 105.13 | 116.23 |
+| Model | Engine | Mem cap | Mode | NV_ERR_NO_MEMORY | MemAvailable floor (GiB) | KV cache tokens | Passed | Single tok/s | 4x tok/s |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.78 | original | 1 | 18.1 | 3,598,383 | 5/6 | 81.92 | - |
+| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | original | 0 | 26.2 | 3,159,444 | 5/6 | 90.66 | 164.25 |
+| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_disabled | 0 | 26.2 | 3,159,444 | 5/6 | 94.74 | 157.12 |
+| Qwen3-Coder-Next-int4 | vLLM | 0.78 | thinking_disabled | 1 | 17.8 | 2,135,312 | 5/6 | 76.78 | 166.60 |
+| Qwen3-Coder-Next-int4 | vLLM | 0.72 | thinking_disabled | 0 | 25.5 | 1,834,454 | 4/6 | 77.88 | 161.21 |
+| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | original_1200cap | 0 | 26.0 | - | 1/6 | 142.63 | 233.67 |
+| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_enabled_4096cap | 0 | 26.0 | - | 4/6 | 141.84 | 239.96 |
+| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | - | 4/6 | 152.81 | 205.61 |
+| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | original_1200cap | 0 | 26.0 | - | 2/6 | 165.45 | 189.31 |
+| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_enabled_4096cap | 0 | 26.0 | - | 5/6 | 196.25 | 186.86 |
+| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | - | 4/6 | 239.07 | 162.01 |
+| Qwen4-35B-A3B Q4_K_M + MTP | llama-swap | n/a | thinking_disabled | 0 | 63.3 | - | 5/6 | 105.13 | 116.23 |
 
 ## Preflight doctor benchmark (12 cases)
 
@@ -65,4 +65,4 @@ Real defects caught: `spark-doctor` caught 7/7 vs naive `MemAvailable` check 0/7
 | defect_mamba_and_nvfp4_sm121_trap | true | false | true | hf_checkpoint |
 | defect_down_lan_oob_nic_in_nccl_socket_ifname | true | false | true | cx7_rdma |
 | defect_missing_infiniband_uverbs_and_low_memlock | true | false | true | cx7_rdma |
-| defect_missing_rocev2_gid_index_3_and_merge_nics_0 | true | false | true | cx7_rdma |
+| defect_dual_cx7_missing_merge_nics_0_and_rocev1_gid_0 | true | false | true | cx7_rdma |

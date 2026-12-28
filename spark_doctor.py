@@ -20,8 +20,10 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import resource
 import sys
+import sysconfig
 import time
 import urllib.error
 import urllib.request
@@ -264,6 +266,87 @@ def _suggest_oob_interfaces(net_states: dict[str, str]) -> list[str]:
     return candidates
 
 
+def _parse_version_tuple(raw: str | tuple[int, ...] | None) -> tuple[int, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, tuple):
+        return tuple(int(x) for x in raw) if raw else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        if val >= 20000:
+            return (val // 10000, (val % 10000) // 100, val % 100)
+        return (val,)
+    parts = [int(p) for p in re.findall(r"\d+", s)]
+    return tuple(parts[:3]) if parts else None
+
+
+def detect_nccl_version(env: dict[str, str] | None = None) -> tuple[int, ...] | None:
+    env_map = env if env is not None else os.environ
+    for key in ("NCCL_VERSION", "TORCH_NCCL_VERSION"):
+        parsed = _parse_version_tuple(env_map.get(key))
+        if parsed:
+            return parsed
+
+    header_paths = [
+        pathlib.Path("/usr/include/nccl.h"),
+        pathlib.Path("/usr/local/cuda/include/nccl.h"),
+    ]
+    purelib = sysconfig.get_path("purelib")
+    if purelib:
+        header_paths.append(pathlib.Path(purelib) / "nvidia" / "nccl" / "include" / "nccl.h")
+
+    for hp in header_paths:
+        if not hp.exists():
+            continue
+        try:
+            with hp.open("r", encoding="utf-8", errors="ignore") as fh:
+                chunk = fh.read(8192)
+            m_maj = re.search(r"#define\s+NCCL_MAJOR\s+(\d+)", chunk)
+            m_min = re.search(r"#define\s+NCCL_MINOR\s+(\d+)", chunk)
+            m_pat = re.search(r"#define\s+NCCL_PATCH\s+(\d+)", chunk)
+            if m_maj and m_min:
+                return (int(m_maj.group(1)), int(m_min.group(1)), int(m_pat.group(1)) if m_pat else 0)
+        except Exception:
+            continue
+    return None
+
+
+def _read_sysfs_gid_tables(
+    sysfs_root: pathlib.Path = pathlib.Path("/sys/class/infiniband"),
+) -> dict[str, dict[int, dict[str, str]]]:
+    tables: dict[str, dict[int, dict[str, str]]] = {}
+    if not sysfs_root.exists():
+        return tables
+    for hca_dir in sorted(sysfs_root.iterdir()):
+        gids_dir = hca_dir / "ports" / "1" / "gids"
+        types_dir = hca_dir / "ports" / "1" / "gid_attrs" / "types"
+        if not gids_dir.exists():
+            continue
+        hca_table: dict[int, dict[str, str]] = {}
+        for idx in range(16):
+            gf = gids_dir / str(idx)
+            if not gf.exists():
+                continue
+            try:
+                gid_val = gf.read_text(encoding="utf-8").strip()
+            except Exception:
+                continue
+            tf = types_dir / str(idx)
+            type_val = ""
+            if tf.exists():
+                try:
+                    type_val = tf.read_text(encoding="utf-8").strip()
+                except Exception:
+                    pass
+            hca_table[idx] = {"gid": gid_val, "type": type_val}
+        if hca_table:
+            tables[hca_dir.name] = hca_table
+    return tables
+
+
 def check_cx7_rdma_readiness(
     expect_ddp: bool = False,
     nodes: int = 1,
@@ -271,15 +354,20 @@ def check_cx7_rdma_readiness(
     ib_devs: list[str] | None = None,
     net_states: dict[str, str] | None = None,
     memlock_soft_bytes: int | None = None,
+    nccl_version: str | tuple[int, ...] | None = None,
+    gid_tables: dict[str, dict[int, dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
     env = env if env is not None else dict(os.environ)
     if nodes < 2 and expect_ddp:
         nodes = 2
     need_rdma = expect_ddp or nodes >= 2
 
+    synthetic_ib = ib_devs is not None
     if ib_devs is None:
         ib_dir = pathlib.Path("/dev/infiniband")
         ib_devs = sorted(p.name for p in ib_dir.iterdir()) if ib_dir.exists() else []
+    if gid_tables is None and not synthetic_ib:
+        gid_tables = _read_sysfs_gid_tables()
     if net_states is None:
         net_states = {}
         net_root = pathlib.Path("/sys/class/net")
@@ -290,6 +378,13 @@ def check_cx7_rdma_readiness(
                     net_states[p.name] = op.read_text(encoding="utf-8").strip().lower()
     if memlock_soft_bytes is None:
         memlock_soft_bytes, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+
+    ver = _parse_version_tuple(nccl_version)
+    if ver is None and (not synthetic_ib or "NCCL_VERSION" in env or "TORCH_NCCL_VERSION" in env):
+        ver = detect_nccl_version(env)
+    auto_gid_supported = (ver is None) or (ver >= (2, 21))
+    raw_gid = env.get("NCCL_IB_GID_INDEX", "").strip()
+    gid_mode = "auto" if (not raw_gid or raw_gid.upper() == "AUTO" or raw_gid == "-1") else "explicit"
 
     warnings: list[str] = []
     fixes: list[str] = []
@@ -325,9 +420,54 @@ def check_cx7_rdma_readiness(
         if nodes >= 3 and env.get("NCCL_IB_MERGE_NICS") != "0":
             warnings.append("MISSING_NCCL_IB_MERGE_NICS_0:set_NCCL_IB_MERGE_NICS=0_on_dual_port_CX7")
             fixes.append("Export NCCL_IB_MERGE_NICS=0 for switchless dual-port ConnectX-7 rings.")
-        if env.get("NCCL_IB_GID_INDEX") != "3":
-            warnings.append("MISSING_NCCL_IB_GID_INDEX_3:set_NCCL_IB_GID_INDEX=3_for_RoCEv2")
-            fixes.append("Export NCCL_IB_GID_INDEX=3 for RoCEv2 over ConnectX-7.")
+
+        if gid_mode == "auto":
+            if not auto_gid_supported and ver is not None:
+                ver_str = ".".join(map(str, ver))
+                warnings.append(
+                    f"MISSING_NCCL_IB_GID_INDEX:nccl_{ver_str}_requires_explicit_RoCEv2_NCCL_IB_GID_INDEX"
+                )
+                fixes.append(
+                    "Set NCCL_IB_GID_INDEX to your IPv4 RoCEv2 GID index from show_gids (often 3), or upgrade to NCCL >= 2.21 for automatic GID selection."
+                )
+        else:
+            if not raw_gid.isdigit():
+                warnings.append(f"INVALID_NCCL_IB_GID_INDEX:{raw_gid}_must_be_non_negative_integer_or_AUTO")
+                fixes.append(
+                    "Unset NCCL_IB_GID_INDEX (recommended on NCCL >= 2.21) or pass a valid RoCEv2 GID index from show_gids."
+                )
+            elif gid_tables:
+                idx = int(raw_gid)
+                hca_filter = env.get("NCCL_IB_HCA", "").strip()
+                checked_hcas = list(gid_tables.keys())
+                if hca_filter and not hca_filter.startswith("^"):
+                    wanted = [
+                        tok.strip().lstrip("=").split(":", 1)[0].strip()
+                        for tok in hca_filter.split(",")
+                        if tok.strip()
+                    ]
+                    matched = [h for h in checked_hcas if any(h == w or h.startswith(w) for w in wanted)]
+                    if matched:
+                        checked_hcas = matched
+                bad_hcas: list[str] = []
+                for hca in checked_hcas:
+                    entry = gid_tables.get(hca, {}).get(idx)
+                    if not entry:
+                        bad_hcas.append(hca)
+                        continue
+                    gid_val = str(entry.get("gid", "")).strip()
+                    gtype = str(entry.get("type", "")).strip().lower()
+                    is_zero = (not gid_val) or (set(gid_val.replace(":", "")) <= {"0"})
+                    is_roce_v1 = ("roce v1" in gtype) and ("roce v2" not in gtype)
+                    if is_zero or is_roce_v1:
+                        bad_hcas.append(hca)
+                if bad_hcas:
+                    warnings.append(
+                        f"INVALID_NCCL_IB_GID_INDEX:index_{idx}_not_valid_RoCEv2_on_{','.join(bad_hcas)}"
+                    )
+                    fixes.append(
+                        "Unset NCCL_IB_GID_INDEX so NCCL >= 2.21 selects the RoCEv2 GID per device automatically, or inspect show_gids across all ports."
+                    )
 
     return {
         "nodes_checked": nodes,
@@ -335,6 +475,8 @@ def check_cx7_rdma_readiness(
         "memlock_unlimited": memlock_soft_bytes == resource.RLIM_INFINITY or memlock_soft_bytes < 0,
         "suggested_oob_interfaces": suggested_oob,
         "net_states": net_states,
+        "nccl_version": ".".join(map(str, ver)) if ver else None,
+        "gid_selection_mode": gid_mode,
         "warnings": warnings,
         "fixes": fixes,
     }
@@ -459,7 +601,11 @@ def run_live_gpu_benchmarks() -> dict[str, Any]:
 def run_doctor(args: argparse.Namespace) -> dict[str, Any]:
     uma = check_uma_memory(planned_job_gib=args.planned_job_gib)
     caches = check_triton_and_inductor_caches()
-    rdma = check_cx7_rdma_readiness(expect_ddp=args.expect_ddp, nodes=args.nodes)
+    rdma = check_cx7_rdma_readiness(
+        expect_ddp=args.expect_ddp,
+        nodes=args.nodes,
+        nccl_version=getattr(args, "nccl_version", "") or None,
+    )
 
     hf = None
     if args.fetch_hf:
@@ -595,6 +741,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--planned-job-gib", type=float, default=8.0, help="Expected GPU memory needed by next job (GiB).")
     ap.add_argument("--nodes", type=int, default=1, help="Number of Sparks in your job (1, 2, or 3+).")
     ap.add_argument("--expect-ddp", action="store_true", help="Enable multi-node ConnectX-7 RDMA checks.")
+    ap.add_argument("--nccl-version", default="", help="Override detected NCCL version (e.g. 2.28.9 or 2.20.5) for RDMA checks.")
     ap.add_argument("--check-hf-config", default="", help="Path to local Hugging Face config.json.")
     ap.add_argument("--check-hf-index", default="", help="Path to local model.safetensors.index.json.")
     ap.add_argument("--fetch-hf", default="", help="Inspect config/index from huggingface.co/<org/repo> without downloading weights.")

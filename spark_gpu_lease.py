@@ -317,13 +317,15 @@ def check_lease_dead_reason(lease: dict[str, Any], d: Path) -> str | None:
         if not flock_path.exists():
             return "flock_file_missing"
         try:
-            with flock_path.open("a+", encoding="utf-8") as fh:
+            with flock_path.open("r", encoding="utf-8") as fh:
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                     return "flock_holder_exited"
                 except BlockingIOError:
                     pass
+        except FileNotFoundError:
+            return "flock_file_missing"
         except Exception:
             pass
 
@@ -934,32 +936,118 @@ def release_lease(lease_id: str) -> dict[str, Any]:
         return {"ok": True, "released": existed, "lease_id": lease_id, "deferred_launched": launched}
 
 
+def _synthesize_passive_services_readonly(active: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not _should_sync_passive():
+        return active
+    specs = load_protected_unit_specs()
+    if not specs:
+        return active
+
+    covered_units = {str(x.get("systemd_unit") or "") for x in active}
+    covered_holders = {_base_holder(str(x.get("holder") or "")) for x in active}
+    now = time.time()
+    boot = get_boot_id()
+    out = list(active)
+
+    for spec in specs:
+        unit = str(spec["unit"])
+        holder = str(spec["holder"])
+        if unit in covered_units or holder in covered_holders:
+            continue
+        scopes = tuple(spec.get("scopes") or ("user", "system"))
+        matched_scope: str | None = None
+        for sc in scopes:
+            if is_unit_active(unit, str(sc)):
+                matched_scope = str(sc)
+                break
+        if matched_scope:
+            lid = str(spec.get("lease_id") or f"standing-{holder}")
+            out.append(
+                {
+                    "lease_id": lid,
+                    "holder": holder,
+                    "mode": str(spec.get("mode") or "shared"),
+                    "reserved_gib": float(spec.get("reserved_gib") or 12.0),
+                    "priority": int(spec.get("priority") or resolve_priority(holder, None)),
+                    "boot_id": boot,
+                    "anchor_pid": None,
+                    "proc_starttime_ticks": None,
+                    "container_name": None,
+                    "require_container_alive": False,
+                    "systemd_unit": unit,
+                    "systemd_scope": matched_scope,
+                    "use_flock": False,
+                    "passive_auto": True,
+                    "acquired_at": dt.datetime.now(dt.timezone.utc).astimezone().isoformat(),
+                    "acquired_epoch": round(now, 3),
+                    "ttl_s": 0.0,
+                    "ttl_expires_at": 0.0,
+                }
+            )
+    return out
+
+
 def get_status() -> dict[str, Any]:
-    with global_mutex() as d:
-        active, reaped = reap_stale_leases_locked(d)
-        launched = drain_deferred_queue_locked(d)
-        if launched:
-            active, _ = reap_stale_leases_locked(d)
-        budgets = _compute_budgets(active)
+    d = lease_dir()
+    active: list[dict[str, Any]] = []
+    stale: list[dict[str, Any]] = []
+    queued: list[dict[str, Any]] = []
+    now = time.time()
+
+    def _read_snapshot() -> None:
+        if not d.exists():
+            return
+        for jf in sorted(d.glob("*.json")):
+            try:
+                lease = json.loads(jf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            reason = check_lease_dead_reason(lease, d)
+            if reason is not None:
+                stale.append({**lease, "stale_reason": reason})
+            else:
+                active.append(lease)
         ddir = d / "deferred"
-        queued = []
         if ddir.exists():
             for jf in sorted(ddir.glob("*.json")):
                 try:
-                    queued.append(json.loads(jf.read_text(encoding="utf-8")))
+                    item = json.loads(jf.read_text(encoding="utf-8"))
                 except Exception:
-                    pass
-        return {
-            "host": socket.gethostname(),
-            "lease_dir": str(d),
-            "total_logical_budget_gib": TOTAL_USABLE_UMA_GIB,
-            "hw_safe_budget_gib": budgets["raw_hw_free_gib"],
-            **budgets,
-            "active_leases": active,
-            "deferred_queue": queued,
-            "deferred_launched_now": launched,
-            "reaped_now": reaped,
-        }
+                    continue
+                exp = float(item.get("expires_at") or 0.0)
+                if exp > 0 and now > exp:
+                    continue
+                queued.append(item)
+
+    mutex_path = d / ".mutex"
+    if mutex_path.exists():
+        try:
+            with mutex_path.open("r", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                try:
+                    _read_snapshot()
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except FileNotFoundError:
+            _read_snapshot()
+    else:
+        _read_snapshot()
+
+    active = _synthesize_passive_services_readonly(active)
+    budgets = _compute_budgets(active)
+    return {
+        "host": socket.gethostname(),
+        "lease_dir": str(d),
+        "read_only": True,
+        "total_logical_budget_gib": TOTAL_USABLE_UMA_GIB,
+        "hw_safe_budget_gib": budgets["raw_hw_free_gib"],
+        **budgets,
+        "active_leases": active,
+        "stale_leases": stale,
+        "deferred_queue": queued,
+        "deferred_launched_now": [],
+        "reaped_now": [],
+    }
 
 
 def get_fleet_status(hosts: list[str] | None = None, remote_bin: str = "spark-gpu-lease") -> dict[str, Any]:
@@ -1186,13 +1274,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="DGX Spark unified-memory GPU lease manager")
     sub = ap.add_subparsers(dest="sub", required=True)
 
-    sub.add_parser("status", help="Reap crashed leases, drain deferred loads, and print active GPU reservations")
+    sub.add_parser("status", help="Inspect active GPU reservations, stale leases, and queued deferred loads (read-only)")
 
     p_fleet = sub.add_parser("fleet-status", help="Print GPU reservations across local or SSH hosts")
     p_fleet.add_argument("--hosts", default="", help="Comma-separated hostnames (or set SPARK_FLEET_HOSTS).")
     p_fleet.add_argument("--remote-bin", default="spark-gpu-lease", help="Remote command name.")
 
-    sub.add_parser("drain-deferred", help="Trigger any queued deferred loads whose reservation budget is now free")
+    sub.add_parser("drain-deferred", help="Reap stale leases and launch any queued deferred loads whose reservation budget is now free")
 
     p_drop = sub.add_parser("drop-cache", help="Drop Linux page cache for model files without sudo (posix_fadvise)")
     p_drop.add_argument("paths", nargs="+", help="Model files (.gguf, .safetensors) or directories.")

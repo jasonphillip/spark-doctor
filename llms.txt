@@ -1,6 +1,6 @@
 # spark-doctor
 
-> Preflight diagnostics, no-sudo unified memory cache cleanup, and GPU memory leases for 1, 2, or 3+ NVIDIA DGX Sparks (GB10).
+> Preflight diagnostics and GPU memory coordination for NVIDIA DGX Spark (GB10).
 
 ## Key files
 

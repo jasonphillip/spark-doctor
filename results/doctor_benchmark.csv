@@ -10,4 +10,4 @@ defect_hidden_visual_mtp_and_dev_transformers,true,false,true,hf_checkpoint
 defect_mamba_and_nvfp4_sm121_trap,true,false,true,hf_checkpoint
 defect_down_lan_oob_nic_in_nccl_socket_ifname,true,false,true,cx7_rdma
 defect_missing_infiniband_uverbs_and_low_memlock,true,false,true,cx7_rdma
-defect_missing_rocev2_gid_index_3_and_merge_nics_0,true,false,true,cx7_rdma
+defect_dual_cx7_missing_merge_nics_0_and_rocev1_gid_0,true,false,true,cx7_rdma

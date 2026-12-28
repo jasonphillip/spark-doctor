@@ -13,6 +13,6 @@
     <text x="24" y="196" fill="#d4d4d8">Recommended fixes:</text>
     <text x="24" y="218" fill="#93c5fd">  - Drop model file page cache without sudo: spark-gpu-lease drop-cache /models/model.gguf</text>
     <text x="24" y="240" fill="#93c5fd">  - Mount a persistent host volume and set -e TRITON_CACHE_DIR=/work/.cache/triton</text>
-    <text x="24" y="276" fill="#e4e4e7">Summary: WARNINGS FOUND (1 blocking, 1 advisory)  [0.5 ms]</text>
+    <text x="24" y="276" fill="#e4e4e7">Summary: WARNINGS FOUND (1 blocking, 1 advisory)</text>
   </g>
 </svg>

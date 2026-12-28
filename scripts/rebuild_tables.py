@@ -61,14 +61,15 @@ def build_markdown() -> str:
         "",
         "## Unified-memory vLLM headroom (0.78 vs 0.72) and thinking-token budgets (Dec 2026)",
         "",
-        "| Model | Engine | Mem cap | Mode | NV_ERR_NO_MEMORY | MemAvailable floor (GiB) | Passed | Single tok/s | 4x tok/s |",
-        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Model | Engine | Mem cap | Mode | NV_ERR_NO_MEMORY | MemAvailable floor (GiB) | KV cache tokens | Passed | Single tok/s | 4x tok/s |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for r in uma:
         four = r["four_stream_tok_s"] or "-"
+        kv = f"{int(r['kv_cache_tokens']):,}" if r.get("kv_cache_tokens") else "-"
         lines.append(
             f"| {r['model']} | {r['engine']} | {r['gpu_memory_utilization']} | {r['mode']} | "
-            f"{r['nv_err_no_memory']} | {r['mem_available_floor_gib']} | {r['tasks_passed']} | "
+            f"{r['nv_err_no_memory']} | {r['mem_available_floor_gib']} | {kv} | {r['tasks_passed']} | "
             f"{r['single_p50_tok_s']} | {four} |"
         )
 

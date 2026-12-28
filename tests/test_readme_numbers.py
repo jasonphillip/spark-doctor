@@ -35,3 +35,22 @@ def test_readme_numbers_match_csv_sources() -> None:
     assert any(round(float(r["wall_sec_incl_startup"])) == 53 for r in multi if r["wall_sec_incl_startup"])
     assert "102s" in readme and "69s" in readme and "53s" in readme
     assert "182k" in readme and "96k" in readme and "72%" in readme
+
+    clean_48m = next(
+        int(r["steady_tok_s"]) for r in multi if r["uma_state"] == "clean_memfree_79gib"
+    )
+    cached_48m = next(
+        int(r["steady_tok_s"]) for r in multi if r["uma_state"].startswith("page_cache_reclaim")
+    )
+    pct_drop = round((clean_48m - cached_48m) / clean_48m * 100)
+    assert f"{pct_drop}%" in readme
+
+    with (ROOT / "results" / "uma_vllm_headroom.csv").open(encoding="utf-8") as fh:
+        uma = list(csv.DictReader(fh))
+    kv_72 = [
+        int(r["kv_cache_tokens"])
+        for r in uma
+        if r["gpu_memory_utilization"] == "0.72" and r.get("kv_cache_tokens")
+    ]
+    assert f"{min(kv_72) / 1e6:.2f}M" in readme
+    assert f"{max(kv_72) / 1e6:.2f}M" in readme
