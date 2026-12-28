@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spark-doctor"
+version = "0.1.0"
+description = "Preflight diagnostics, no-sudo unified memory cache cleanup, and GPU memory leases for 1, 2, or 3+ NVIDIA DGX Sparks (GB10)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [{ name = "Jason Phillip" }]
+keywords = [
+  "dgx-spark",
+  "gb10",
+  "blackwell",
+  "nvidia",
+  "unified-memory",
+  "vllm",
+  "llama-cpp",
+  "pytorch",
+  "connectx-7",
+  "rdma",
+  "nccl",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jasonphillip/spark-doctor"
+Repository = "https://github.com/jasonphillip/spark-doctor"
+
+[project.scripts]
+spark-doctor = "spark_doctor:main"
+spark-gpu-lease = "spark_gpu_lease:main"
+
+[tool.setuptools]
+py-modules = ["spark_doctor", "spark_gpu_lease"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

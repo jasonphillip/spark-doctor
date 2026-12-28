@@ -1,0 +1,7 @@
+arm,kernel_stack,attention_mode,steps,mean_train_sec,steady_tok_s,speedup_vs_arm1,unseen_test_bpb
+arm1_eager_py,PyRMSNorm + split projections,causal_bleed,600,94.55,104606,1.00,1.3737
+arm2_aten_fused,nn.RMSNorm + fused QKV/GateUp,causal_bleed,600,73.58,136250,1.30,1.3761
+arm3_compiled_default,aten_fused + torch.compile(default) + compiled Muon,causal_bleed,600,47.78,241201,2.31,1.3709
+arm4_sdpa_4d_docmask,aten_fused (eager),sdpa_4d_docmask,600,76.81,130089,1.24,1.4015
+arm5_flex_docmask,aten_fused + torch.compile(default) + compiled Muon,flex_docmask,600,46.98,249757,2.39,1.4040
+arm6_flex_isotime,aten_fused + torch.compile(default) + compiled Muon,flex_docmask,1408,94.34,250970,2.40,1.1488

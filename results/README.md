@@ -1,0 +1,68 @@
+# Measured results
+
+Generated from the CSV files in this folder by `python3 scripts/rebuild_tables.py`.
+
+## Single-Spark PyTorch training (26 Python repositories, 3 seeds)
+
+| Arm | Stack | Attention | Steps | Mean train time (s) | Steady tok/s | Speedup | Unseen test BPB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| arm1_eager_py | PyRMSNorm + split projections | causal_bleed | 600 | 94.55 | 104,606 | 1.00x | 1.3737 |
+| arm2_aten_fused | nn.RMSNorm + fused QKV/GateUp | causal_bleed | 600 | 73.58 | 136,250 | 1.30x | 1.3761 |
+| arm3_compiled_default | aten_fused + torch.compile(default) + compiled Muon | causal_bleed | 600 | 47.78 | 241,201 | 2.31x | 1.3709 |
+| arm4_sdpa_4d_docmask | aten_fused (eager) | sdpa_4d_docmask | 600 | 76.81 | 130,089 | 1.24x | 1.4015 |
+| arm5_flex_docmask | aten_fused + torch.compile(default) + compiled Muon | flex_docmask | 600 | 46.98 | 249,757 | 2.39x | 1.4040 |
+| arm6_flex_isotime | aten_fused + torch.compile(default) + compiled Muon | flex_docmask | 1408 | 94.34 | 250,970 | 2.40x | 1.1488 |
+
+## Multi-Spark scaling and unified-memory page-cache slowdown
+
+| Study | Params (M) | Sparks | Memory state | Wall time incl. startup (s) | Steady tok/s | Speedup |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| end_to_end_120steps | 49.0 | 1 | clean | 101.98 | - | 1.00x |
+| end_to_end_120steps | 49.0 | 2 | clean | 68.88 | - | 1.48x |
+| end_to_end_120steps | 49.0 | 3 | clean | 52.83 | - | 1.93x |
+| end_to_end_120steps | 15.0 | 1 | clean | 44.47 | - | 1.00x |
+| end_to_end_120steps | 15.0 | 2 | clean | 33.76 | - | 1.32x |
+| end_to_end_120steps | 15.0 | 3 | clean | 27.36 | - | 1.63x |
+| compiled_ddp_crossover | 14.03 | 1 | clean | - | 247,811 | 1.00x |
+| compiled_ddp_crossover | 14.03 | 3 | clean | - | 547,845 | 2.21x |
+| compiled_ddp_crossover | 47.79 | 1 | clean | - | 83,423 | 1.00x |
+| compiled_ddp_crossover | 47.79 | 3 | page_cache_reclaim_memfree_19gib_cached_54gib | - | 96,354 | 1.16x |
+| compiled_ddp_crossover | 47.79 | 3 | clean_memfree_79gib | - | 181,691 | 2.18x |
+| compiled_ddp_crossover | 113.27 | 1 | clean | - | 39,556 | 1.00x |
+| compiled_ddp_crossover | 113.27 | 3 | clean | - | 85,569 | 2.16x |
+
+## Unified-memory vLLM headroom (0.78 vs 0.72) and thinking-token budgets (Dec 2026)
+
+| Model | Engine | Mem cap | Mode | NV_ERR_NO_MEMORY | MemAvailable floor (GiB) | Passed | Single tok/s | 4x tok/s |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.78 | original | 1 | 18.1 | 5/6 | 81.92 | - |
+| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | original | 0 | 26.2 | 5/6 | 90.66 | 164.25 |
+| Qwen4-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_disabled | 0 | 26.2 | 5/6 | 94.74 | 157.12 |
+| Qwen3-Coder-Next-int4 | vLLM | 0.78 | thinking_disabled | 1 | 17.8 | 5/6 | 76.78 | 166.60 |
+| Qwen3-Coder-Next-int4 | vLLM | 0.72 | thinking_disabled | 0 | 25.5 | 4/6 | 77.88 | 161.21 |
+| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | original_1200cap | 0 | 26.0 | 1/6 | 142.63 | 233.67 |
+| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_enabled_4096cap | 0 | 26.0 | 4/6 | 141.84 | 239.96 |
+| Qwen3.6-35B-A3B-NVFP4 + MTP-3 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | 4/6 | 152.81 | 205.61 |
+| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | original_1200cap | 0 | 26.0 | 2/6 | 165.45 | 189.31 |
+| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_enabled_4096cap | 0 | 26.0 | 5/6 | 196.25 | 186.86 |
+| Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | 4/6 | 239.07 | 162.01 |
+| Qwen4-35B-A3B Q4_K_M + MTP | llama-swap | n/a | thinking_disabled | 0 | 63.3 | 5/6 | 105.13 | 116.23 |
+
+## Preflight doctor benchmark (12 cases)
+
+Real defects caught: `spark-doctor` caught 7/7 vs naive `MemAvailable` check 0/7.
+
+| Case | Defect | Naive check | spark-doctor | Category |
+| --- | --- | --- | --- | --- |
+| valid_single_node_persistent_cache_92gib_free | false | false | false | valid |
+| valid_multi_spark_cx7_rdma_active_oob | false | false | false | valid |
+| valid_pure_moe_checkpoint | false | false | false | valid |
+| valid_host_dev_session_no_container | false | false | false | valid |
+| edge_valid_oneshot_container_tmp_cache | false | false | true | edge_warning |
+| defect_root_poisoned_triton_cache_subdir | true | false | true | cache_permissions |
+| defect_uma_coresidency_cliff_14gib_free_for_8gib_job | true | false | true | uma_memory |
+| defect_hidden_visual_mtp_and_dev_transformers | true | false | true | hf_checkpoint |
+| defect_mamba_and_nvfp4_sm121_trap | true | false | true | hf_checkpoint |
+| defect_down_lan_oob_nic_in_nccl_socket_ifname | true | false | true | cx7_rdma |
+| defect_missing_infiniband_uverbs_and_low_memlock | true | false | true | cx7_rdma |
+| defect_missing_rocev2_gid_index_3_and_merge_nics_0 | true | false | true | cx7_rdma |

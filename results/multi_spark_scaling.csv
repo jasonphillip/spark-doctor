@@ -1,0 +1,14 @@
+study,model_params_m,nodes,uma_state,wall_sec_incl_startup,steady_tok_s,speedup_vs_1node,runs_per_hr_3x_1node,runs_per_hr_1x_3node
+end_to_end_120steps,49.0,1,clean,101.98,,1.00,,
+end_to_end_120steps,49.0,2,clean,68.88,,1.48,,
+end_to_end_120steps,49.0,3,clean,52.83,,1.93,,
+end_to_end_120steps,15.0,1,clean,44.47,,1.00,,
+end_to_end_120steps,15.0,2,clean,33.76,,1.32,,
+end_to_end_120steps,15.0,3,clean,27.36,,1.63,,
+compiled_ddp_crossover,14.03,1,clean,0.0,247811,1.00,149.3,68.1
+compiled_ddp_crossover,14.03,3,clean,0.0,547845,2.21,149.3,68.1
+compiled_ddp_crossover,47.79,1,clean,0.0,83423,1.00,53.4,35.0
+compiled_ddp_crossover,47.79,3,page_cache_reclaim_memfree_19gib_cached_54gib,0.0,96354,1.16,53.4,18.8
+compiled_ddp_crossover,47.79,3,clean_memfree_79gib,0.0,181691,2.18,53.4,35.0
+compiled_ddp_crossover,113.27,1,clean,0.0,39556,1.00,26.4,17.3
+compiled_ddp_crossover,113.27,3,clean,0.0,85569,2.16,26.4,17.3
