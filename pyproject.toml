@@ -38,3 +38,4 @@ py-modules = ["spark_doctor", "spark_gpu_lease"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
