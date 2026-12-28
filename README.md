@@ -2,89 +2,54 @@
 
 [![Tests](https://github.com/jasonphillip/spark-doctor/actions/workflows/tests.yml/badge.svg)](https://github.com/jasonphillip/spark-doctor/actions/workflows/tests.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Preflight checks, no-sudo page-cache cleanup, and unified-memory GPU leases for NVIDIA DGX Sparks (GB10).**
+**Keep your NVIDIA DGX Spark fast, stop memory crashes, and run multiple AI tools on the same box.**
 
-On a 128 GB unified-memory DGX Spark, standard tools can report 90+ GiB of `MemAvailable` while Linux file cache cuts multi-node speed nearly in half or pushes vLLM into `NV_ERR_NO_MEMORY`. `spark-doctor` checks unified memory, Docker Triton caches, Hugging Face model bloat, and ConnectX-7 RDMA in under a millisecond with pure Python stdlib. `spark-gpu-lease` coordinates shared and exclusive memory across vLLM, `llama.cpp`, `llama-swap`, embeddings, and PyTorch training with no background daemon.
+Unlike a desktop GPU with dedicated VRAM, a DGX Spark shares one 128 GB memory pool between Linux and the GPU. Because of that, your machine can report 90 GB available while old model files left in Linux file cache cut GPU speed nearly in half, or two local AI tools starting together crash the box.
+
+Most Spark tools launch or watch one model at a time, and the usual forum workaround for cache lockups uses `sudo` to wipe the whole machine's disk cache. This repository gives you two small Python tools you would otherwise have to build yourself. `spark-doctor` checks your memory, Docker caches, Hugging Face model files, and multi-Spark cables in under a millisecond before you launch a job. `spark-gpu-lease` drops cache on specific model files without `sudo`, coordinates shared memory across `vLLM`, `llama.cpp`, embeddings, and PyTorch with no background service, and cleans up automatically if a job crashes.
+
+Nothing here is locked to today's models. You can inspect any brand-new Hugging Face model's real memory footprint before downloading 50+ GB of weights, and run a 10-second GPU self-test after any future driver or Docker update to make sure your Spark is still running at full speed.
 
 <p align="center">
-  <img src="docs/media/terminal-demo.svg" width="820" alt="spark-doctor catching hidden Linux page cache and an ephemeral Docker Triton cache">
+  <img src="docs/media/spark-speedups.png" width="840" alt="Measured DGX Spark training times across 1, 2, and 3 Sparks and the 54 GB file-cache slowdown">
 </p>
+
+## What it helps with
+
+| Setup | What it fixes for you | Guide |
+| --- | --- | --- |
+| One Spark | Stops out-of-memory crashes on 30B+ models, keeps Docker compiler caches warm across restarts, clears leftover model file cache without `sudo`, and shares memory safely across local servers | [One Spark](docs/recipes-1-2-3-sparks.md#one-spark) |
+| Two Sparks | Checks your ConnectX-7 cable, memory lock limits, and active network ports before a two-node launch hangs | [Two Sparks](docs/recipes-1-2-3-sparks.md#two-sparks-direct-connectx-7-cable) |
+| Three or more Sparks | Catches a single cache-heavy Spark dragging the whole cluster down, and shows when separate single-Spark queues finish more jobs per hour than one combined run | [Three Sparks](docs/recipes-1-2-3-sparks.md#three-or-more-sparks-connectx-7-ring-or-switch) |
+
+## What changed on real runs
+
+On a single Spark, fixing two PyTorch defaults and mounting a persistent Docker cache cut a 95-second Python training run down to 48 seconds on the exact same code. Across multiple machines, the same training job dropped from 102s on one Spark to 69s on two and 53s on three. Clearing 54 GB of leftover file cache on one node restored three-Spark speed from 96k back to 182k tokens per second.
+
+For local LLM serving, lowering vLLM's unified memory cap from 78% to 72% stopped kernel out-of-memory warnings on 30B+ models while keeping full decode speed and over 3 million tokens of context cache. Full model tables, raw CSVs, and exact commands live in [`results/`](results/README.md) and [`docs/recipes-1-2-3-sparks.md`](docs/recipes-1-2-3-sparks.md).
 
 ## Quick start
 
-Everything runs on Python 3.9+ standard library with zero external packages. Clone the repository and run the checks directly on your Spark.
+Zero external dependencies (Python 3.9+ standard library). Clone the repo and run any check directly on your Spark.
 
 ```bash
 git clone https://github.com/jasonphillip/spark-doctor.git
 cd spark-doctor
 
-# Check 1 Spark (pass --nodes 2 or --nodes 3 for multi-Spark ConnectX-7 checks)
-python3 spark_doctor.py
-
-# Inspect a Hugging Face model's config and weight shards before downloading 50+ GB
-python3 spark_doctor.py --fetch-hf Qwen/Qwen3-32B
-
-# Drop Linux file cache on unloaded GGUF or safetensors shards without sudo
+python3 spark_doctor.py                           # Check 1 Spark (or --nodes 2 / --nodes 3)
+python3 spark_doctor.py --fetch-hf Qwen/Qwen3-32B # Check a model before downloading 50+ GB
+python3 spark_doctor.py --bench-gpu               # 10-second live GPU self-test (uses torch)
 python3 spark_gpu_lease.py drop-cache /path/to/model.gguf
-
-# Wrap any server or training job in a crash-safe unified-memory lease
-python3 spark_gpu_lease.py wrap --holder vllm --mode exclusive --gib 88 -- vllm serve ...
 ```
 
-To measure PyTorch kernel and `FlexAttention` speedups directly on your own driver and container, add `--bench-gpu` (imports `torch` on demand).
-
-```bash
-python3 spark_doctor.py --bench-gpu
-```
-
-## Pick your setup
-
-| Setup | What this fixes | Start here |
-| --- | --- | --- |
-| One Spark | Stops `NV_ERR_NO_MEMORY` with `--gpu-memory-utilization 0.72`, catches root-owned or `/tmp` Triton caches, drops model page cache without `sudo`, and coordinates co-resident services | `python3 spark_doctor.py` and [One Spark recipe](docs/recipes-1-2-3-sparks.md#one-spark) |
-| Two Sparks | Checks direct ConnectX-7 cable devices, memlock limits, RoCEv2 GID index 3, and dead bootstrap interfaces before launch hangs | `python3 spark_doctor.py --nodes 2` and [Two Sparks recipe](docs/recipes-1-2-3-sparks.md#two-sparks-direct-connectx-7-cable) |
-| Three or more Sparks | Validates dual-port ConnectX-7 ring flags (`NCCL_IB_MERGE_NICS=0`), catches single-node page-cache stragglers, and shows when independent 1-Spark queues beat multi-node runs | `python3 spark_doctor.py --nodes 3` and [Three Sparks recipe](docs/recipes-1-2-3-sparks.md#three-or-more-sparks-connectx-7-ring-or-switch) |
-
-## Measured results
-
-All numbers below come from the CSV files in [`results/`](results/README.md), measured on NVIDIA DGX Spark (GB10, kernel 7.0, driver 580.196, `nvcr.io/nvidia/vllm:26.10-py3`) in December 2026.
-
-<p align="center">
-  <img src="docs/media/spark-speedups.png" width="840" alt="Measured DGX Spark training times across 1 to 3 nodes and the hidden 54 GiB Linux page-cache slowdown">
-</p>
-
-On one Spark, replacing Python `RMSNorm` and split projections with native `nn.RMSNorm`, fused QKV/GateUp, and `torch.compile(mode="default")` cut 600-step training time on 26 Python repositories (3 seeds) from **94.55 s** (`104,606 tok/s`) down to **47.78 s** (`241,201 tok/s`, `1.3709` vs `1.3737` test BPB). Given the same 94 seconds of wall-clock time, the compiled `FlexAttention` stack finished 1,408 steps (`250,970 tok/s`) and dropped unseen-repo test error to `1.1488` BPB.
-
-Lowering `--gpu-memory-utilization` from `0.78` to `0.72` on a 128 GB Spark removed kernel `NV_ERR_NO_MEMORY` warnings (`1` down to `0` on `Qwen4-35B-A3B-NVFP4` and `Qwen3-Coder-Next-int4`), raised the `MemAvailable` floor from `18.1 GiB` to `26.2 GiB`, and lifted `Qwen4-35B-A3B-NVFP4` single-stream decode from `81.9` to `90.7 tok/s` while keeping `3.16M` KV cache tokens.
-
-| Measurement | 1 Spark | 2 Sparks | 3 Sparks | Notes |
-| --- | ---: | ---: | ---: | --- |
-| 49M model, 120 steps incl. startup (1 run each) | 102 s | 69 s | 53 s | Includes 12 to 16 s container and NCCL startup |
-| 48M compiled model, clean memory (`MemFree` 79 GiB) | 83.4k tok/s | - | 181.7k tok/s | 2.18x single-run speedup over ConnectX-7 RDMA |
-| 48M compiled model, 54 GiB page cache (`MemFree` 19 GiB) | 83.4k tok/s | - | 96.4k tok/s | Both runs showed 91+ GiB `MemAvailable` |
-
-Full CSVs and the table rebuild script live in [`results/README.md`](results/README.md).
-
-## Use with your coding agent and run tests
-
-Point Claude Code, Codex, Cursor, or Antigravity at this checkout and paste this prompt.
+If you use Claude Code, Codex, Cursor, or Antigravity, point it at this checkout and paste this prompt.
 
 ```text
 Read AGENTS.md and llms.txt. Run python3 spark_doctor.py for my setup, explain any warnings, and show me the exact commands to fix them.
 ```
 
-Run the test suite and verify that the tables match the CSV files locally.
-
-```bash
-python3 -m pytest -q
-python3 scripts/rebuild_tables.py --check
-```
-
 ## Limits
 
-- `spark-doctor` reads Linux `/proc/meminfo`, `/sys/class/net`, and `/dev/infiniband`. It targets Linux DGX Spark hosts and uses mocked fixtures in CI.
-- `spark-gpu-lease drop-cache` calls `os.posix_fadvise(..., POSIX_FADV_DONTNEED)`, which releases clean file-backed page cache only. Dirty pages and active `mlock` mappings stay in memory.
-- End-to-end 1 to 3 Spark wall-clock times (`102 s`, `69 s`, `53 s`) are single runs per topology and include container startup. Long-running training benefits more from multi-node RDMA than short sweeps.
-- I built and tested this toolkit on my own three DGX Sparks using LLMs to help write scripts and tests, and checked every result against the saved run logs.
+`spark-doctor` reads Linux `/proc/meminfo`, `/sys/class/net`, and `/dev/infiniband`, so it targets Linux DGX Spark hosts and uses mock fixtures in CI. `drop-cache` releases clean file-backed page cache only, leaving dirty pages and locked mappings untouched. I built and tested this on my own three DGX Sparks using LLMs to help write scripts and tests, and verified every number against the saved run logs.
 
 **Jason Phillip** · [Website](https://jasonphillip.com) · [GitHub](https://github.com/jasonphillip) · [LinkedIn](https://www.linkedin.com/in/jasonphillip/) · [MIT License](LICENSE)
