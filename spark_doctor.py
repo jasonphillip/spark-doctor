@@ -5,14 +5,16 @@ Pure Python 3.9+ stdlib for all static checks (zero external dependencies).
 Optional `--bench-gpu` imports `torch` on demand to measure real GB10 kernel
 speedups on your current driver and container.
 
-Checks five classes of DGX Spark slowdowns, hangs, and OOM hazards across
+Checks six classes of DGX Spark slowdowns, hangs, and OOM hazards across
 1, 2, or 3+ nodes:
   1. 128 GB Unified LPDDR5X Memory (UMA), swap pressure, and hidden Linux page cache
   2. Triton / TorchInductor cache permissions and ephemeral container /tmp mounts
   3. Hugging Face checkpoint inspection (`config.json` + `model.safetensors.index.json`)
      before downloading large weights (offline files or `--fetch-hf org/repo`)
   4. ConnectX-7 200GbE RDMA readiness for 2-Spark direct cable or 3+ Spark rings
-  5. Optional live GB10 PyTorch kernel micro-benchmark (`--bench-gpu`)
+  5. Read-only `cuBLASLt` library advisory for GB10 wide-K NVFP4 GEMM heuristics
+     (distinguishing host libraries from container or live-PID workload libraries)
+  6. Optional live GB10 PyTorch kernel micro-benchmark (`--bench-gpu`)
 """
 from __future__ import annotations
 
@@ -482,6 +484,761 @@ def check_cx7_rdma_readiness(
     }
 
 
+MEASURED_CUBLASLT_NVFP4_BUILDS: dict[str, dict[str, Any]] = {
+    "13.1.1.3": {
+        "recorded_runtime_version": 130101,
+        "status": "tested_wide_k_streamk_top1",
+        "wide_k_top1_algo": 70,
+        "wide_k_top1_splitk": -2,
+        "wide_k_within_build_alt_speedup_range": "2.00x-3.00x",
+        "summary": (
+            "In our 7-case standalone GB10 (sm_121) cuBLASLt NVFP4 (VEC16_UE4M3, TN, 32 MiB workspace) "
+            "microbenchmark adapted from NVIDIA/CUDALibrarySamples#401, libcublasLt.so.13.1.1.3 "
+            "(recorded cublasLtGetVersion()=130101) ranked Stream-K (algo=70, splitK=-2) first on all 6 "
+            "wide-K (K > M) cases (101.53-137.62 TFLOP/s), while the best returned splitK=1 candidate in "
+            "the same heuristic call reached 275.70-333.65 TFLOP/s (2.00x-3.00x within 13.1.1.3); on the "
+            "tall-M control (32768, 4096, 5376) BF16, Stream-K (#5, splitK=-2) beat #0 (333.66 vs "
+            "285.30 TFLOP/s, 1.17x)."
+        ),
+    },
+    "13.8.1.7": {
+        "recorded_runtime_version": 130801,
+        "status": "tested_wide_k_splitk1_top1",
+        "wide_k_top1_algo": 67,
+        "wide_k_top1_splitk": 1,
+        "wide_k_within_build_alt_speedup_range": "1.00x-1.10x",
+        "summary": (
+            "On the same 6 tested wide-K GB10 NVFP4 GEMM cases, libcublasLt.so.13.8.1.7 "
+            "(recorded cublasLtGetVersion()=130801) ranked algo=67, splitK=1 first at 323.20-348.22 TFLOP/s "
+            "(and algo=70, splitK=1 first at 351.61 TFLOP/s on the tall-M control); another returned "
+            "splitK=1 candidate still beat #0 on 5 of 6 wide-K cases by up to 9.8% (368.75 TFLOP/s)."
+        ),
+    },
+}
+
+_CUBLASLT_FILE_VER_RE = re.compile(r"libcublasLt\.so\.(\d+\.\d+\.\d+(?:\.\d+)?)$")
+_CUBLASLT_DOTTED_VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
+
+
+def parse_cublaslt_version(raw: str | None) -> dict[str, Any] | None:
+    """Parse a 3/4-part cuBLASLt version string or 6-digit CUBLAS_VERSION integer.
+
+    Static parsing never executes cublasLtGetVersion(): dotted strings yield an
+    inferred CUBLAS_VERSION integer (MAJOR*10000 + MINOR*100 + PATCH), while a
+    6-digit integer decodes MAJOR.MINOR.PATCH with unknown 4th build digit.
+    Rejects 2-part CUDA toolkit versions (e.g. '13.4'), 5-digit cudaRuntimeGetVersion()
+    integers (e.g. '13040'), GPU driver versions (e.g. '580.196.07'), and model names.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        if len(s) != 6:
+            return None
+        val = int(s)
+        major = val // 10000
+        minor = (val % 10000) // 100
+        patch = val % 100
+        if not (10 <= major < 100):
+            return None
+        return {
+            "version": f"{major}.{minor}.{patch}",
+            "major": major,
+            "minor": minor,
+            "patch": patch,
+            "build": None,
+            "inferred_version_int": val,
+            "supplied_version_int": val,
+            "observed_runtime_version_int": None,
+            "observed_runtime_query": False,
+            "build_known": False,
+            "input_kind": "runtime_integer",
+        }
+    m = _CUBLASLT_DOTTED_VER_RE.match(s)
+    if not m:
+        return None
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= major < 100 and 0 <= minor < 100 and 0 <= patch < 100):
+        return None
+    build_s = m.group(4)
+    build = int(build_s) if build_s is not None else None
+    inferred_int = major * 10000 + minor * 100 + patch
+    ver_str = f"{major}.{minor}.{patch}.{build}" if build is not None else f"{major}.{minor}.{patch}"
+    return {
+        "version": ver_str,
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "build": build,
+        "inferred_version_int": inferred_int,
+        "supplied_version_int": None,
+        "observed_runtime_version_int": None,
+        "observed_runtime_query": False,
+        "build_known": build is not None,
+        "input_kind": "full_build" if build is not None else "three_part_version",
+    }
+
+
+def _extract_wheel_cublas_version(real_path: pathlib.Path) -> str | None:
+    """Resolve version for an unversioned wheel file (e.g. nvidia/cu13/lib/libcublasLt.so.13)
+    only when verified against an installed nvidia_cublas*.dist-info/RECORD entry and file size.
+    """
+    try:
+        st_size = real_path.stat().st_size
+    except OSError:
+        return None
+    parents = list(real_path.parents)[:5]
+    for site_dir in parents:
+        if not site_dir.is_dir():
+            continue
+        try:
+            dist_dirs = sorted(site_dir.glob("nvidia_cublas*.dist-info"))
+        except OSError:
+            continue
+        if not dist_dirs:
+            continue
+        try:
+            rel_posix = real_path.relative_to(site_dir).as_posix()
+        except ValueError:
+            continue
+        for dist_dir in dist_dirs:
+            rec_file = dist_dir / "RECORD"
+            meta_file = dist_dir / "METADATA"
+            if not (rec_file.is_file() and meta_file.is_file()):
+                continue
+            try:
+                rec_lines = rec_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            matched_record = False
+            for ln in rec_lines:
+                parts = ln.strip().split(",")
+                if not parts or parts[0] != rel_posix:
+                    continue
+                if len(parts) >= 3 and parts[2].strip().isdigit():
+                    if int(parts[2].strip()) != st_size:
+                        continue
+                matched_record = True
+                break
+            if not matched_record:
+                continue
+            try:
+                with meta_file.open("r", encoding="utf-8", errors="ignore") as fh:
+                    meta_head = fh.read(4096)
+            except OSError:
+                continue
+            m_ver = re.search(r"^Version:\s*(\S+)", meta_head, flags=re.MULTILINE)
+            if m_ver:
+                return m_ver.group(1).strip()
+    return None
+
+
+def inspect_cublaslt_library_file(
+    path: pathlib.Path,
+    origin: str = "explicit_lib",
+) -> dict[str, Any]:
+    """Identify a libcublasLt shared object from static filename/wheel metadata without dlopen."""
+    req_str = str(path)
+    if not os.path.lexists(req_str) or not path.exists():
+        return {
+            "path": req_str,
+            "resolved_path": None,
+            "exists": False,
+            "valid_elf": False,
+            "origin": origin,
+            "version": None,
+            "inferred_version_int": None,
+            "observed_runtime_version_int": None,
+            "observed_runtime_query": False,
+            "build_known": False,
+            "version_source": "missing",
+        }
+    real_p = pathlib.Path(os.path.realpath(req_str))
+    if not real_p.is_file():
+        return {
+            "path": req_str,
+            "resolved_path": str(real_p),
+            "exists": False,
+            "valid_elf": False,
+            "origin": origin,
+            "version": None,
+            "inferred_version_int": None,
+            "observed_runtime_version_int": None,
+            "observed_runtime_query": False,
+            "build_known": False,
+            "version_source": "not_regular_file",
+        }
+    try:
+        with real_p.open("rb") as fh:
+            magic = fh.read(4)
+    except OSError:
+        magic = b""
+    valid_elf = magic == b"\x7fELF"
+    if not valid_elf:
+        return {
+            "path": req_str,
+            "resolved_path": str(real_p),
+            "exists": True,
+            "valid_elf": False,
+            "origin": origin,
+            "version": None,
+            "inferred_version_int": None,
+            "observed_runtime_version_int": None,
+            "observed_runtime_query": False,
+            "build_known": False,
+            "version_source": "invalid_elf",
+        }
+
+    parsed: dict[str, Any] | None = None
+    version_source = "unversioned_soname"
+    for candidate_name in (real_p.name, path.name):
+        m = _CUBLASLT_FILE_VER_RE.search(candidate_name)
+        if m:
+            parsed = parse_cublaslt_version(m.group(1))
+            if parsed:
+                version_source = "resolved_filename"
+                break
+
+    if parsed is None:
+        wheel_ver = _extract_wheel_cublas_version(real_p)
+        if wheel_ver:
+            parsed = parse_cublaslt_version(wheel_ver)
+            if parsed:
+                version_source = "wheel_dist_info"
+
+    return {
+        "path": req_str,
+        "resolved_path": str(real_p),
+        "exists": True,
+        "valid_elf": True,
+        "origin": origin,
+        "version": parsed["version"] if parsed else None,
+        "inferred_version_int": parsed["inferred_version_int"] if parsed else None,
+        "observed_runtime_version_int": None,
+        "observed_runtime_query": False,
+        "build_known": bool(parsed["build_known"]) if parsed else False,
+        "version_source": version_source,
+    }
+
+
+def discover_installed_cublaslt_libraries(
+    in_container: bool = False,
+    env: dict[str, str] | None = None,
+    search_dirs: list[tuple[str, pathlib.Path]] | None = None,
+) -> list[dict[str, Any]]:
+    """Passively scan standard library locations for installed libcublasLt.so files."""
+    env_map = env if env is not None else dict(os.environ)
+    if search_dirs is None:
+        dirs: list[tuple[str, pathlib.Path]] = []
+        ld_path = env_map.get("LD_LIBRARY_PATH", "")
+        for raw_d in ld_path.split(":"):
+            raw_d = raw_d.strip()
+            if raw_d:
+                dirs.append(("ld_library_path", pathlib.Path(raw_d)))
+
+        seen_sp: set[str] = set()
+        sp_candidates: list[str] = []
+        for key in ("purelib", "platlib"):
+            sp = sysconfig.get_path(key)
+            if sp:
+                sp_candidates.append(sp)
+        for p_entry in sys.path:
+            if p_entry and p_entry.endswith(("site-packages", "dist-packages")):
+                sp_candidates.append(p_entry)
+        for sp in sp_candidates:
+            if sp not in seen_sp:
+                seen_sp.add(sp)
+                sp_p = pathlib.Path(sp)
+                for sub in ("cu13", "cublas", "cu12"):
+                    dirs.append(("python_wheel", sp_p / "nvidia" / sub / "lib"))
+
+        sys_origin = "container_system_lib" if in_container else "host_system_lib"
+        for arch_dir in ("aarch64-linux-gnu", "x86_64-linux-gnu"):
+            base = pathlib.Path("/usr/lib") / arch_dir
+            dirs.append((sys_origin, base / "libcublas" / "13"))
+            dirs.append((sys_origin, base / "libcublas" / "12"))
+            dirs.append((sys_origin, base))
+
+        cuda_origin = "container_cuda" if in_container else "host_cuda"
+        cuda_roots = [pathlib.Path("/usr/local/cuda")]
+        usr_local = pathlib.Path("/usr/local")
+        if usr_local.is_dir():
+            try:
+                cuda_roots.extend(sorted(usr_local.glob("cuda-*")))
+            except OSError:
+                pass
+        for cr in cuda_roots:
+            dirs.append((cuda_origin, cr / "targets" / "sbsa-linux" / "lib"))
+            dirs.append((cuda_origin, cr / "targets" / "x86_64-linux" / "lib"))
+            dirs.append((cuda_origin, cr / "lib64"))
+        search_dirs = dirs
+
+    found: list[dict[str, Any]] = []
+    seen_resolved: set[str] = set()
+    soname_re = re.compile(r"^libcublasLt\.so(?:\.\d+)*$")
+    large_multiarch_names = {"aarch64-linux-gnu", "x86_64-linux-gnu"}
+    for origin, d in search_dirs:
+        if not d.is_dir():
+            continue
+        direct_hits = [
+            d / name
+            for name in ("libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so")
+            if os.path.lexists(d / name)
+        ]
+        if direct_hits or d.name in large_multiarch_names:
+            entries = direct_hits
+        else:
+            try:
+                entries = sorted(
+                    (p for p in d.iterdir() if soname_re.match(p.name)),
+                    key=lambda p: (len(p.name), p.name),
+                )
+            except OSError:
+                continue
+        for cand in entries:
+            info = inspect_cublaslt_library_file(cand, origin=origin)
+            if not info["valid_elf"] or not info["resolved_path"]:
+                continue
+            if info["resolved_path"] in seen_resolved:
+                continue
+            seen_resolved.add(info["resolved_path"])
+            found.append(info)
+    return found
+
+
+def inspect_proc_maps_cublaslt(
+    pid: int,
+    proc_root: pathlib.Path = pathlib.Path("/proc"),
+    maps_text: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Read /proc/<pid>/maps without touching the process to see mapped libcublasLt files."""
+    if maps_text is None:
+        maps_file = proc_root / str(pid) / "maps"
+        try:
+            maps_text = maps_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            return [], str(exc)
+
+    mapped_paths: list[tuple[str, bool]] = []
+    seen_paths: set[str] = set()
+    for ln in maps_text.splitlines():
+        parts = ln.strip().split(None, 5)
+        if len(parts) < 6:
+            continue
+        raw_path = parts[5].strip()
+        deleted = False
+        if raw_path.endswith(" (deleted)"):
+            raw_path = raw_path[: -len(" (deleted)")].strip()
+            deleted = True
+        base_name = pathlib.Path(raw_path).name
+        if not base_name.startswith("libcublasLt.so"):
+            continue
+        if raw_path not in seen_paths:
+            seen_paths.add(raw_path)
+            mapped_paths.append((raw_path, deleted))
+
+    results: list[dict[str, Any]] = []
+    for mp, deleted in mapped_paths:
+        origin = f"pid:{pid}"
+        inspected: dict[str, Any] | None = None
+        if maps_text is not None:
+            # Pure text fixture or cross-namespace fallback: inspect only if path does not rely on host '/'.
+            proc_ns_candidate = proc_root / str(pid) / "root" / mp.lstrip("/")
+            if proc_ns_candidate.exists():
+                inspected = inspect_cublaslt_library_file(proc_ns_candidate, origin=origin)
+        else:
+            proc_ns_candidate = proc_root / str(pid) / "root" / mp.lstrip("/")
+            if proc_ns_candidate.exists():
+                inspected = inspect_cublaslt_library_file(proc_ns_candidate, origin=origin)
+            elif pathlib.Path(mp).exists():
+                inspected = inspect_cublaslt_library_file(pathlib.Path(mp), origin=origin)
+
+        if inspected and inspected["valid_elf"]:
+            inspected["mapped_path"] = mp
+            inspected["deleted"] = deleted
+            if not inspected["version"]:
+                m = _CUBLASLT_FILE_VER_RE.search(pathlib.Path(mp).name)
+                if m:
+                    parsed = parse_cublaslt_version(m.group(1))
+                    if parsed:
+                        inspected["version"] = parsed["version"]
+                        inspected["inferred_version_int"] = parsed["inferred_version_int"]
+                        inspected["build_known"] = parsed["build_known"]
+                        inspected["version_source"] = "proc_maps_filename"
+            results.append(inspected)
+            continue
+
+        m = _CUBLASLT_FILE_VER_RE.search(pathlib.Path(mp).name)
+        parsed = parse_cublaslt_version(m.group(1)) if m else None
+        results.append(
+            {
+                "path": mp,
+                "resolved_path": mp,
+                "mapped_path": mp,
+                "deleted": deleted,
+                "exists": False,
+                "valid_elf": True,
+                "origin": origin,
+                "version": parsed["version"] if parsed else None,
+                "inferred_version_int": parsed["inferred_version_int"] if parsed else None,
+                "observed_runtime_version_int": None,
+                "observed_runtime_query": False,
+                "build_known": bool(parsed["build_known"]) if parsed else False,
+                "version_source": "proc_maps_filename" if parsed else "unversioned_proc_maps_path",
+            }
+        )
+    return results, None
+
+
+def _classify_cublaslt_build(info: dict[str, Any] | None) -> str:
+    if not info or not info.get("version"):
+        return "unknown_version"
+    ver = str(info["version"])
+    rt = info.get("inferred_version_int")
+    if info.get("build_known"):
+        measured = MEASURED_CUBLASLT_NVFP4_BUILDS.get(ver)
+        return str(measured["status"]) if measured else "untested_version"
+    if rt == 130101:
+        return "runtime_130101_matches_tested_13_1_1_series"
+    if rt == 130801:
+        return "runtime_130801_matches_tested_13_8_1_series"
+    return "untested_version"
+
+
+def check_cublaslt_nvfp4(
+    cublaslt_lib: str = "",
+    cublaslt_pid: int = 0,
+    cublaslt_version: str = "",
+    in_container: bool | None = None,
+    env: dict[str, str] | None = None,
+    search_dirs: list[tuple[str, pathlib.Path]] | None = None,
+    proc_root: pathlib.Path = pathlib.Path("/proc"),
+    proc_maps_text: str | None = None,
+) -> dict[str, Any]:
+    """Read-only GB10 cuBLASLt NVFP4 wide-K heuristic advisory check.
+
+    Distinguishes installed host/container libraries, explicit file paths,
+    user-supplied version strings, and /proc/<pid>/maps process mappings.
+    Never loads shared objects, never initializes CUDA, never claims that
+    static identification proves NVFP4 execution or algorithm selection, and
+    never fails a health check (warnings is always empty).
+    """
+    env_map = env if env is not None else dict(os.environ)
+    if in_container is None:
+        in_container = pathlib.Path("/.dockerenv").exists()
+
+    installed_libs = discover_installed_cublaslt_libraries(
+        in_container=in_container,
+        env=env_map,
+        search_dirs=search_dirs,
+    )
+
+    explicit_lib = cublaslt_lib.strip()
+    explicit_ver = cublaslt_version.strip()
+    has_pid = cublaslt_pid > 0 or proc_maps_text is not None
+    selectors_used = int(bool(explicit_lib)) + int(bool(has_pid)) + int(bool(explicit_ver))
+
+    manual_steps = [
+        "Inspect which libcublasLt file a running process actually maps (read-only): python3 spark_doctor.py --cublaslt-pid <PID> (or awk '/libcublasLt/ {print $NF}' /proc/<PID>/maps | sort -u).",
+        "Inspect a specific library file or container symlink without starting a GPU job: python3 spark_doctor.py --cublaslt-lib /path/to/libcublasLt.so.13",
+        "To observe live cuBLASLt heuristic selection rather than static file metadata, run a single short test call with CUBLASLT_LOG_LEVEL=4 CUBLASLT_LOG_FILE=/tmp/cublaslt.log and check whether wide-K NVFP4 GEMMs invoke cublasLtMatmulAlgoGetHeuristic and pick splitK=-2.",
+    ]
+
+    evidence_kind = "container_install_scan" if in_container else "host_install_scan"
+    active_lib: dict[str, Any] | None = None
+    status = "not_found"
+    uncertainty: str | None = None
+    advisories: list[str] = []
+    fixes: list[str] = []
+
+    if selectors_used > 1:
+        evidence_kind = "conflicting_selectors"
+        status = "ambiguous"
+        uncertainty = (
+            "Multiple explicit inputs (--cublaslt-pid, --cublaslt-lib, --cublaslt-version) were "
+            "provided at once; pass a single input."
+        )
+        advisories.append("CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:multiple_explicit_selectors")
+    elif has_pid:
+        evidence_kind = "process_mapped_library"
+        pid_libs, err = inspect_proc_maps_cublaslt(
+            cublaslt_pid, proc_root=proc_root, maps_text=proc_maps_text
+        )
+        if err is not None:
+            status = "not_found"
+            uncertainty = f"Could not read /proc/{cublaslt_pid}/maps ({err}); mapped cuBLASLt build is unknown."
+            advisories.append(f"CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:pid_{cublaslt_pid}_maps_unreadable")
+        elif not pid_libs:
+            status = "not_found"
+            uncertainty = (
+                f"Process {cublaslt_pid} currently has no libcublasLt.so entry in /proc/{cublaslt_pid}/maps "
+                "(it may not use cuBLASLt or has not loaded it yet)."
+            )
+            advisories.append(f"CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:pid_{cublaslt_pid}_no_cublaslt_mapped")
+        elif len({x.get("version") or x.get("resolved_path") for x in pid_libs}) > 1:
+            status = "ambiguous"
+            uncertainty = f"Process {cublaslt_pid} maps multiple distinct libcublasLt files."
+            advisories.append(f"CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:pid_{cublaslt_pid}_multiple_libs")
+        else:
+            active_lib = pid_libs[0]
+            status = _classify_cublaslt_build(active_lib)
+            if status == "unknown_version":
+                uncertainty = (
+                    f"Process {cublaslt_pid} maps an unversioned SONAME ({active_lib.get('mapped_path')}) "
+                    "without verified build metadata; refusing to dlopen unknown binary or infer from CUDA/driver version."
+                )
+                advisories.append(f"CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:pid_{cublaslt_pid}_unknown_build")
+            elif not active_lib.get("build_known"):
+                uncertainty = (
+                    f"Process {cublaslt_pid} maps 3-part version {active_lib['version']} "
+                    f"(inferred CUBLAS_VERSION {active_lib['inferred_version_int']}) without the 4th build digit; "
+                    "a mapped library also does not prove the process ran NVFP4 GEMMs."
+                )
+            else:
+                uncertainty = (
+                    f"Shows libcublasLt mapped in /proc/{cublaslt_pid}/maps (version inferred from filename/metadata, "
+                    "not queried via cublasLtGetVersion()); mapping alone does not prove the process ran NVFP4 GEMMs "
+                    "or selected a specific algorithm."
+                )
+    elif explicit_lib:
+        evidence_kind = "explicit_file_path"
+        info = inspect_cublaslt_library_file(pathlib.Path(explicit_lib), origin="explicit_lib")
+        if not info["exists"]:
+            status = "not_found"
+            uncertainty = f"Specified cuBLASLt file path does not exist: {explicit_lib}"
+            advisories.append("CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:explicit_lib_not_found")
+        elif not info["valid_elf"]:
+            status = "unknown_version"
+            uncertainty = f"Specified path is not a valid ELF shared object: {explicit_lib}"
+            advisories.append("CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:explicit_lib_not_elf")
+        else:
+            active_lib = info
+            status = _classify_cublaslt_build(active_lib)
+            if status == "unknown_version":
+                uncertainty = (
+                    f"File {info['resolved_path']} carries only an unversioned SONAME without verified wheel "
+                    "RECORD metadata; refusing to dlopen unknown binary or infer from CUDA/driver version."
+                )
+                advisories.append("CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:explicit_lib_unversioned_soname")
+            elif not active_lib.get("build_known"):
+                uncertainty = (
+                    f"File exposes 3-part version {active_lib['version']} "
+                    f"(inferred CUBLAS_VERSION {active_lib['inferred_version_int']}) without the 4th build digit; "
+                    "inspecting a file on disk does not show whether a workload loads it or runs NVFP4 GEMMs."
+                )
+            else:
+                uncertainty = (
+                    "Version inferred statically from file/wheel metadata without calling cublasLtGetVersion(); "
+                    "inspecting a file path does not prove a workload loads this file or runs NVFP4 GEMMs."
+                )
+    elif explicit_ver:
+        evidence_kind = "user_supplied_version"
+        parsed = parse_cublaslt_version(explicit_ver)
+        if parsed is None:
+            status = "unknown_version"
+            uncertainty = (
+                f"Cannot parse '{explicit_ver}' as a 3/4-part cuBLASLt version or 6-digit CUBLAS_VERSION "
+                "integer; refusing to infer a cuBLASLt build from a driver version, 2-part CUDA version, or model name."
+            )
+            advisories.append("CUBLASLT_NVFP4_IDENTIFICATION_UNCERTAIN_ADVISORY:invalid_explicit_version")
+        else:
+            src_kind = (
+                "user_supplied_runtime_integer"
+                if parsed["input_kind"] == "runtime_integer"
+                else "user_supplied_version"
+            )
+            active_lib = {
+                "path": None,
+                "resolved_path": None,
+                "exists": None,
+                "valid_elf": None,
+                "origin": "user_supplied_version",
+                "version": parsed["version"],
+                "inferred_version_int": parsed["inferred_version_int"],
+                "supplied_version_int": parsed["supplied_version_int"],
+                "observed_runtime_version_int": None,
+                "observed_runtime_query": False,
+                "build_known": parsed["build_known"],
+                "version_source": src_kind,
+            }
+            status = _classify_cublaslt_build(active_lib)
+            if not parsed["build_known"]:
+                uncertainty = (
+                    f"Evaluated user-supplied input '{explicit_ver}' (decoded to {parsed['version']}, "
+                    f"CUBLAS_VERSION {parsed['inferred_version_int']}); omits the 4th build digit and does not "
+                    "inspect any local file or running process."
+                )
+            elif parsed["version"] == "13.8.0.1":
+                uncertainty = (
+                    "Evaluated user-supplied version 13.8.0.1 (inferred CUBLAS_VERSION 130800, untested); note "
+                    "that cublasLtGetVersion()=130801 decodes to 13.8.1 (for example libcublasLt.so.13.8.1.7)."
+                )
+            else:
+                uncertainty = (
+                    f"Evaluated user-supplied version '{explicit_ver}' without inspecting local files or running "
+                    "processes; does not prove a workload loads this build or executes NVFP4 GEMMs."
+                )
+    else:
+        if not installed_libs:
+            status = "not_found"
+            uncertainty = (
+                "No local libcublasLt.so found in standard paths; workload library is unknown because "
+                "containers or custom environments may bundle their own copy."
+            )
+        else:
+            distinct_keys = {(x["version"] or f"unknown:{x['resolved_path']}") for x in installed_libs}
+            if len(distinct_keys) > 1:
+                status = "ambiguous"
+                desc = ", ".join(
+                    f"{x['version'] or 'unknown'} [{x['origin']}]" for x in installed_libs
+                )
+                uncertainty = (
+                    f"Multiple distinct installed libcublasLt builds found ({desc}), and containers may "
+                    "bundle a separate library; host/environment scan cannot tell which library a workload uses."
+                )
+                if any(
+                    x.get("version") == "13.1.1.3" or x.get("inferred_version_int") == 130101
+                    for x in installed_libs
+                ):
+                    advisories.append(
+                        "CUBLASLT_NVFP4_AMBIGUOUS_INSTALLED_LIBS_ADVISORY:13.1.1.3_present_among_multiple_local_builds"
+                    )
+                    fixes.append(
+                        "Check which libcublasLt file a running process actually maps (read-only): "
+                        "python3 spark_doctor.py --cublaslt-pid <PID> (or inspect a file with --cublaslt-lib /path/to/libcublasLt.so.13)."
+                    )
+            else:
+                active_lib = installed_libs[0]
+                status = _classify_cublaslt_build(active_lib)
+                if status == "unknown_version":
+                    uncertainty = (
+                        f"Found {active_lib['resolved_path']} without versioned filename or wheel RECORD metadata; "
+                        "refusing to dlopen unknown binary or infer from CUDA/driver version."
+                    )
+                elif not in_container:
+                    uncertainty = (
+                        "Host installation scan only (version inferred statically from filename/wheel metadata); "
+                        "containers and separate virtualenvs often load their own libcublasLt.so.13, and installation "
+                        "alone does not prove a workload runs NVFP4 GEMMs."
+                    )
+                else:
+                    uncertainty = (
+                        "Container installation scan only (version inferred statically from filename/wheel metadata); "
+                        "pass --cublaslt-pid <PID> to check which library a live process maps."
+                    )
+
+    host_workload_disagreement = False
+    if selectors_used == 1 and active_lib and active_lib.get("inferred_version_int") is not None and installed_libs:
+        if active_lib.get("build_known"):
+            installed_vers = [x["version"] for x in installed_libs if x.get("version")]
+            host_workload_disagreement = any(v != active_lib["version"] for v in installed_vers)
+        else:
+            installed_rts = [
+                x["inferred_version_int"]
+                for x in installed_libs
+                if x.get("inferred_version_int") is not None
+            ]
+            host_workload_disagreement = any(
+                rt != active_lib["inferred_version_int"] for rt in installed_rts
+            )
+
+    if status in ("tested_wide_k_streamk_top1", "runtime_130101_matches_tested_13_1_1_series"):
+        ver_label = active_lib["version"] if active_lib else "13.1.1"
+        rt_label = active_lib["inferred_version_int"] if active_lib else 130101
+        advisories.append(
+            f"CUBLASLT_NVFP4_WIDE_K_STREAMK_ADVISORY:source={evidence_kind}_version={ver_label}_cublas_version={rt_label}_wide_k_top1_splitk=-2_2.00x_to_3.00x_slower_within_13.1.1.3_gemm"
+        )
+        if evidence_kind in ("host_install_scan", "container_install_scan"):
+            fixes.append(
+                "Check which libcublasLt file your running process or container actually maps (read-only): "
+                "python3 spark_doctor.py --cublaslt-pid <PID> (or inspect a file with --cublaslt-lib /path/to/libcublasLt.so.13)."
+            )
+        else:
+            fixes.append(
+                "Identifying cuBLASLt 13.1.1.3 does not by itself prove NVFP4 heuristic use; to inspect live "
+                "heuristic selection on a short test call, run with CUBLASLT_LOG_LEVEL=4 "
+                "CUBLASLT_LOG_FILE=/tmp/cublaslt.log and check whether wide-K NVFP4 GEMMs pick splitK=-2."
+            )
+
+    scope_notes = {
+        "host_install_scan": (
+            "Host scan shows local library installations only; containers or virtualenvs may load a different "
+            "build, and installation does not prove a workload ran NVFP4 GEMMs or experienced a slowdown."
+        ),
+        "container_install_scan": (
+            "Container scan shows installed libraries only; it does not prove a process mapped this file, ran "
+            "NVFP4 GEMMs, selected an algorithm, or experienced a slowdown."
+        ),
+        "user_supplied_version": (
+            "Evaluates user-supplied version input only; it does not inspect local processes or prove a workload "
+            "loaded this build, ran NVFP4 GEMMs, or experienced a slowdown."
+        ),
+        "explicit_file_path": (
+            "Identifies an explicit library file on disk without loading it; it does not prove a workload mapped "
+            "this file, ran NVFP4 GEMMs, selected an algorithm, or experienced a slowdown."
+        ),
+        "process_mapped_library": (
+            "Shows a library mapped in /proc/<PID>/maps by that process; mapping alone does not prove the process "
+            "ran NVFP4 GEMMs, called top-1 heuristics, selected a particular algorithm, or experienced a slowdown."
+        ),
+        "conflicting_selectors": "Conflicting explicit inputs prevented single-target evaluation.",
+    }
+
+    if status == "tested_wide_k_streamk_top1":
+        explanation = MEASURED_CUBLASLT_NVFP4_BUILDS["13.1.1.3"]["summary"]
+    elif status == "runtime_130101_matches_tested_13_1_1_series":
+        explanation = (
+            "CUBLAS_VERSION 130101 corresponds to cuBLASLt 13.1.1 (4th build digit unknown; tested build was 13.1.1.3). "
+            + MEASURED_CUBLASLT_NVFP4_BUILDS["13.1.1.3"]["summary"]
+        )
+    elif status == "tested_wide_k_splitk1_top1":
+        explanation = MEASURED_CUBLASLT_NVFP4_BUILDS["13.8.1.7"]["summary"]
+    elif status == "runtime_130801_matches_tested_13_8_1_series":
+        explanation = (
+            "CUBLAS_VERSION 130801 decodes to cuBLASLt 13.8.1 (not 13.8.0.1, which is 130800; 4th build digit "
+            "unknown; tested build was 13.8.1.7). "
+            + MEASURED_CUBLASLT_NVFP4_BUILDS["13.8.1.7"]["summary"]
+        )
+    elif status == "untested_version" and active_lib:
+        explanation = (
+            f"cuBLASLt {active_lib['version']} (inferred CUBLAS_VERSION {active_lib['inferred_version_int']}) "
+            "was not in spark-doctor's GB10 NVFP4 measurement set (only 13.1.1.3 and 13.8.1.7 were tested)."
+        )
+    elif status == "ambiguous":
+        explanation = (
+            "Multiple candidate cuBLASLt libraries or inputs exist; inspect a specific running PID or file path."
+        )
+    elif status == "unknown_version":
+        explanation = (
+            "Could not determine exact cuBLASLt build metadata statically without loading code or guessing from "
+            "CUDA/driver versions."
+        )
+    else:
+        explanation = "No local or target libcublasLt shared library was identified."
+
+    return {
+        "evidence_kind": evidence_kind,
+        "evidence_scope_note": scope_notes[evidence_kind],
+        "in_container": in_container,
+        "observed_runtime_query": False,
+        "proves_nvfp4_execution": False,
+        "proves_algorithm_selection": False,
+        "proves_slowdown": False,
+        "status": status,
+        "active_library": active_lib,
+        "discovered_installed_libraries": installed_libs,
+        "host_workload_disagreement": host_workload_disagreement,
+        "uncertainty": uncertainty,
+        "explanation": explanation,
+        "manual_verification_steps": manual_steps,
+        "warnings": [],
+        "advisories": advisories,
+        "fixes": fixes,
+    }
+
+
 def run_live_gpu_benchmarks() -> dict[str, Any]:
     import torch
     import torch.nn as nn
@@ -606,6 +1363,11 @@ def run_doctor(args: argparse.Namespace) -> dict[str, Any]:
         nodes=args.nodes,
         nccl_version=getattr(args, "nccl_version", "") or None,
     )
+    cublaslt = check_cublaslt_nvfp4(
+        cublaslt_lib=getattr(args, "cublaslt_lib", "") or "",
+        cublaslt_pid=int(getattr(args, "cublaslt_pid", 0) or 0),
+        cublaslt_version=getattr(args, "cublaslt_version", "") or "",
+    )
 
     hf = None
     if args.fetch_hf:
@@ -640,14 +1402,18 @@ def run_doctor(args: argparse.Namespace) -> dict[str, Any]:
         + (gpu_bench["warnings"] if gpu_bench else [])
     )
     all_fixes: list[str] = []
-    for section in (uma, caches, rdma, hf, gpu_bench):
+    for section in (uma, caches, rdma, cublaslt, hf, gpu_bench):
         if section:
             for fx in section.get("fixes", []):
                 if fx not in all_fixes:
                     all_fixes.append(fx)
 
     blocking = [w for w in all_warnings if not w.startswith("GB10_SM121_DETECTED")]
-    advisories = [w for w in all_warnings if w.startswith("GB10_SM121_DETECTED")] + uma.get("advisories", [])
+    advisories = (
+        [w for w in all_warnings if w.startswith("GB10_SM121_DETECTED")]
+        + uma.get("advisories", [])
+        + cublaslt.get("advisories", [])
+    )
     return {
         "ok": len(blocking) == 0,
         "blocking_warnings": blocking,
@@ -656,6 +1422,7 @@ def run_doctor(args: argparse.Namespace) -> dict[str, Any]:
         "uma_memory": uma,
         "compiler_caches": caches,
         "cx7_rdma": rdma,
+        "cublaslt_nvfp4": cublaslt,
         "hf_checkpoint": hf,
         "gpu_microbench": gpu_bench,
     }
@@ -706,6 +1473,87 @@ def format_human_report(res: dict[str, Any]) -> str:
             f"pass --nodes 2 or --nodes 3 for multi-node checks)"
         )
 
+    cb = res.get("cublaslt_nvfp4")
+    if cb:
+        st = cb["status"]
+        ev_kind = cb.get("evidence_kind", "host_install_scan")
+        act = cb.get("active_library") or {}
+        ver = act.get("version")
+        rt = act.get("inferred_version_int")
+        vsrc = act.get("version_source", "")
+        other_installed = [
+            x["version"]
+            for x in cb.get("discovered_installed_libraries", [])
+            if x.get("version") and x.get("version") != ver
+        ]
+        diff_note = ""
+        if cb.get("host_workload_disagreement") and other_installed:
+            diff_note = f"; differs from installed {', '.join(dict.fromkeys(other_installed))}"
+
+        ev_labels = {
+            "host_install_scan": "host installation scan",
+            "container_install_scan": "container installation scan",
+            "user_supplied_version": "user-supplied version",
+            "explicit_file_path": "explicit library file",
+            "process_mapped_library": "process memory map",
+            "conflicting_selectors": "conflicting inputs",
+        }
+        ev_label = ev_labels.get(ev_kind, ev_kind)
+
+        if vsrc == "user_supplied_runtime_integer":
+            ver_desc = f"{ver} (decoded from user-supplied integer {rt}, build digit unknown{diff_note})"
+        elif not act.get("build_known"):
+            ver_desc = f"{ver} (inferred CUBLAS_VERSION {rt}, build digit unknown{diff_note})"
+        else:
+            ver_desc = f"{ver} (inferred CUBLAS_VERSION {rt}{diff_note})"
+
+        if st in ("tested_wide_k_splitk1_top1", "runtime_130801_matches_tested_13_8_1_series"):
+            lines.append(
+                f"  [INFO] cuBLASLt NVFP4 ({ev_label}): {ver_desc} — "
+                "ranked splitK=1 first on 6 tested GB10 wide-K NVFP4 cases "
+                "(another candidate beat #0 by up to 9.8%; static check does not observe kernel dispatch)"
+            )
+        elif st in ("tested_wide_k_streamk_top1", "runtime_130101_matches_tested_13_1_1_series"):
+            tail = (
+                "; containers may load a different build"
+                if ev_kind == "host_install_scan"
+                else "; static check does not prove NVFP4 execution"
+            )
+            lines.append(
+                f"  [INFO] cuBLASLt NVFP4 ({ev_label}): {ver_desc} — "
+                "ranked Stream-K (splitK=-2) first on 6 tested GB10 wide-K NVFP4 cases "
+                "(best splitK=1 was 2.00x-3.00x faster within 13.1.1.3"
+                + tail
+                + ")"
+            )
+        elif st == "untested_version":
+            lines.append(
+                f"  [INFO] cuBLASLt NVFP4 ({ev_label}): {ver_desc} — "
+                "not in measured GB10 NVFP4 set (only 13.1.1.3 and 13.8.1.7 were tested)"
+            )
+        elif st == "ambiguous":
+            lines.append(
+                f"  [INFO] cuBLASLt NVFP4 ({ev_label}, ambiguous): "
+                f"{cb.get('uncertainty') or cb.get('explanation')}"
+            )
+        elif st == "unknown_version":
+            lines.append(
+                f"  [INFO] cuBLASLt NVFP4 ({ev_label}, unknown build): "
+                f"{cb.get('uncertainty') or cb.get('explanation')}"
+            )
+        else:
+            if ev_kind in ("host_install_scan", "container_install_scan"):
+                lines.append(
+                    f"  [INFO] cuBLASLt NVFP4 ({ev_label}): no local libcublasLt.so found in standard paths — "
+                    "workload library unknown (containers or custom paths may bundle their own copy; "
+                    "pass --cublaslt-pid <PID> or --cublaslt-lib <PATH>)"
+                )
+            else:
+                lines.append(
+                    f"  [INFO] cuBLASLt NVFP4 ({ev_label}, not found): "
+                    f"{cb.get('uncertainty') or cb.get('explanation')}"
+                )
+
     hf = res.get("hf_checkpoint")
     if hf:
         if hf["warnings"]:
@@ -742,6 +1590,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nodes", type=int, default=1, help="Number of Sparks in your job (1, 2, or 3+).")
     ap.add_argument("--expect-ddp", action="store_true", help="Enable multi-node ConnectX-7 RDMA checks.")
     ap.add_argument("--nccl-version", default="", help="Override detected NCCL version (e.g. 2.28.9 or 2.20.5) for RDMA checks.")
+    ap.add_argument("--cublaslt-lib", default="", help="Inspect an explicit libcublasLt.so file or symlink path without loading it.")
+    ap.add_argument("--cublaslt-pid", type=int, default=0, help="Inspect /proc/<PID>/maps read-only to see which libcublasLt.so a process maps.")
+    ap.add_argument("--cublaslt-version", default="", help="Evaluate a user-supplied cuBLASLt build (e.g. 13.1.1.3, 13.8.1.7) or 6-digit CUBLAS_VERSION integer (e.g. 130101, 130801).")
     ap.add_argument("--check-hf-config", default="", help="Path to local Hugging Face config.json.")
     ap.add_argument("--check-hf-index", default="", help="Path to local model.safetensors.index.json.")
     ap.add_argument("--fetch-hf", default="", help="Inspect config/index from huggingface.co/<org/repo> without downloading weights.")

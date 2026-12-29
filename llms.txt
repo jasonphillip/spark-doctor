@@ -5,7 +5,7 @@
 ## Key files
 
 - `README.md`: quick start, setup table for 1/2/3+ Sparks, measured results, limits.
-- `spark_doctor.py`: standalone stdlib preflight CLI (`--nodes 1|2|3`, `--fetch-hf`, `--bench-gpu`, `--json`).
+- `spark_doctor.py`: standalone stdlib preflight CLI (`--nodes 1|2|3`, `--cublaslt-pid`, `--cublaslt-lib`, `--fetch-hf`, `--bench-gpu`, `--json`).
 - `spark_gpu_lease.py`: zero-daemon `fcntl.flock` GPU memory lease manager and `drop-cache` (`posix_fadvise`) utility.
 - `docs/recipes-1-2-3-sparks.md`: tested Docker, vLLM, llama-swap, PyTorch, and ConnectX-7 RDMA recipes.
 - `results/README.md`: tables generated from `results/*.csv` via `scripts/rebuild_tables.py`.

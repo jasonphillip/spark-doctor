@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -54,3 +55,56 @@ def test_readme_numbers_match_csv_sources() -> None:
     ]
     assert f"{min(kv_72) / 1e6:.2f}M" in readme
     assert f"{max(kv_72) / 1e6:.2f}M" in readme
+
+    with (ROOT / "results" / "cublaslt_nvfp4_gemm.csv").open(encoding="utf-8") as fh:
+        cublaslt = list(csv.DictReader(fh))
+    assert len(cublaslt) == 7
+    wide_rows = [r for r in cublaslt if r["case_role"] == "wide_k"]
+    ctrl_rows = [r for r in cublaslt if r["case_role"] == "tall_m_control"]
+    assert len(wide_rows) == 6
+    assert len(ctrl_rows) == 1
+
+    for r in cublaslt:
+        flops = 2.0 * int(r["m"]) * int(r["n"]) * int(r["k"])
+        for ms_col, tf_col in (
+            ("v13_1_1_3_top1_p50_ms", "v13_1_1_3_top1_tflops"),
+            ("v13_1_1_3_alt_p50_ms", "v13_1_1_3_alt_tflops"),
+            ("v13_8_1_7_top1_p50_ms", "v13_8_1_7_top1_tflops"),
+            ("v13_8_1_7_best_p50_ms", "v13_8_1_7_best_tflops"),
+        ):
+            calc_tf = flops / (float(r[ms_col]) * 1e9)
+            assert abs(calc_tf - float(r[tf_col])) <= 0.06, (r, ms_col, calc_tf)
+        ratio_131 = float(r["v13_1_1_3_top1_p50_ms"]) / float(r["v13_1_1_3_alt_p50_ms"])
+        assert abs(ratio_131 - float(r["v13_1_1_3_alt_vs_top1_x"])) <= 0.01
+        ratio_138 = float(r["v13_8_1_7_top1_p50_ms"]) / float(r["v13_8_1_7_best_p50_ms"])
+        assert abs(ratio_138 - float(r["v13_8_1_7_best_vs_top1_x"])) <= 0.01
+
+    c131_h0_tf = [float(r["v13_1_1_3_top1_tflops"]) for r in wide_rows]
+    c131_alt_tf = [float(r["v13_1_1_3_alt_tflops"]) for r in wide_rows]
+    c131_ratios = [float(r["v13_1_1_3_alt_vs_top1_x"]) for r in wide_rows]
+    c138_h0_tf = [float(r["v13_8_1_7_top1_tflops"]) for r in wide_rows]
+    c138_best_tf = [float(r["v13_8_1_7_best_tflops"]) for r in wide_rows]
+
+    assert f"{min(c131_h0_tf):.2f}" in readme and f"{max(c131_h0_tf):.2f}" in readme
+    assert f"{min(c131_alt_tf):.2f}" in readme and f"{max(c131_alt_tf):.2f}" in readme
+    assert f"{min(c131_ratios):.2f}x" in readme and f"{max(c131_ratios):.2f}x" in readme
+    assert f"{min(c138_h0_tf):.2f}" in readme and f"{max(c138_h0_tf):.2f}" in readme
+    assert f"{max(c138_best_tf):.2f}" in readme
+    assert ctrl_rows[0]["v13_1_1_3_alt_splitk"] == "-2"
+    assert f"{float(ctrl_rows[0]['v13_1_1_3_alt_vs_top1_x']):.2f}x" in readme
+    assert "13.1.1.3" in readme and "13.8.1.7" in readme
+
+
+def test_local_markdown_links_resolve() -> None:
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    for md_rel in ("README.md", "results/README.md", "docs/recipes-1-2-3-sparks.md", "AGENTS.md"):
+        md_path = ROOT / md_rel
+        text = md_path.read_text(encoding="utf-8")
+        for target in link_re.findall(text):
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel_file = target.split("#", 1)[0]
+            if not rel_file:
+                continue
+            resolved = (md_path.parent / rel_file).resolve()
+            assert resolved.exists(), f"Broken local link {target} in {md_rel}"

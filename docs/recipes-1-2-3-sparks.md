@@ -36,6 +36,20 @@ Reading a 40 to 60 GB model file fills Linux page cache. Even when `MemAvailable
 python3 spark_gpu_lease.py drop-cache /models/qwen4-35b-q4_k_m.gguf
 ```
 
+### Check which `cuBLASLt` library a process or file path resolves to
+
+In standalone GB10 NVFP4 (`VEC16_UE4M3`, `32 MiB` workspace) GEMM benchmarks (see [`results/README.md`](../results/README.md)), `libcublasLt.so.13.1.1.3` ranked a `2.00x–3.00x` slower Stream-K candidate (`splitK=-2`) `#0` on six wide-`K` (`K > M`) cases (while Stream-K won `1.17x` on a tall-`M` control), whereas `libcublasLt.so.13.8.1.7` ranked `algo=67, splitK=1` `#0` on all six wide-`K` cases.
+
+A default host scan only shows what is installed on the host, while containers and virtualenvs often carry a different `libcublasLt.so.13`. Use `--cublaslt-pid` to see which library a live process maps in `/proc/<PID>/maps`, `--cublaslt-lib` to inspect a specific file without loading it, or `--cublaslt-version` to look up a version string:
+
+```bash
+python3 spark_doctor.py --cublaslt-pid <WORKLOAD_PID>
+python3 spark_doctor.py --cublaslt-lib /usr/local/cuda/lib64/libcublasLt.so.13
+python3 spark_doctor.py --cublaslt-version 13.8.1.7
+```
+
+Static identification does not prove that a process executed NVFP4 GEMMs, used `requestedAlgoCount=1`, selected a particular algorithm, or experienced a slowdown. To inspect live heuristic calls on a short test request, run with `CUBLASLT_LOG_LEVEL=4 CUBLASLT_LOG_FILE=/tmp/cublaslt.log` and examine the logged heuristic entries.
+
 ### Fast single-Spark PyTorch training
 
 1. Replace hand-written Python `RMSNorm` with `torch.nn.RMSNorm` and fuse `QKV` and `GateUp` projections for a 1.30x speedup with zero compile wait.

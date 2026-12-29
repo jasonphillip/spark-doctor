@@ -48,6 +48,20 @@ Generated from the CSV files in this folder by `python3 scripts/rebuild_tables.p
 | Nemotron-3.5-Lightning-30B-A3B-NVFP4 | vLLM | 0.72 | thinking_disabled | 0 | 26.0 | - | 4/6 | 239.07 | 162.01 |
 | Qwen4-35B-A3B Q4_K_M + MTP | llama-swap | n/a | thinking_disabled | 0 | 63.3 | - | 5/6 | 105.13 | 116.23 |
 
+## GB10 cuBLASLt NVFP4 heuristic comparison (13.1.1.3 vs 13.8.1.7, Dec 2026)
+
+Standalone `cuBLASLt` NVFP4 (`CUDA_R_4F_E2M1`, `VEC16_UE4M3`, column-major TN, `32 MiB` workspace, `requestedAlgoCount=16`) microbenchmark on NVIDIA GB10 (`sm_121`, 48 SMs), adapted from [`NVIDIA/CUDALibrarySamples#401`](https://github.com/NVIDIA/CUDALibrarySamples/issues/401) (cross-posted at [`NVIDIA/dgx-spark-playbooks#138`](https://github.com/NVIDIA/dgx-spark-playbooks/issues/138)). Both builds (`libcublasLt.so.13.1.1.3`, runtime `cublasLtGetVersion()=130101`; `libcublasLt.so.13.8.1.7`, runtime `cublasLtGetVersion()=130801`) ran the same compiled binary inside `nvcr.io/nvidia/vllm:26.10-py3` with non-cancelling pseudo-random FP4 nibbles and unit (`1.0`) `UE4M3` block scales (original host-library container mount command not retained). `13.1.1.3 alt / #0` compares the fastest returned `splitK=1` candidate (or fastest overall candidate `#5, splitK=-2` on the tall-`M` control) against `#0` within `13.1.1.3`.
+
+| Role | Col-major `(M, N, K)` | Out | `13.1.1.3` `#0` (`algo`, `splitK`) | `13.1.1.3` `#0` p50 ms (TFLOP/s) | `13.1.1.3` best alt (`#idx`, `splitK`) | `13.1.1.3` alt p50 ms (TFLOP/s) | `13.1.1.3` alt / `#0` | `13.8.1.7` `#0` (`algo`, `splitK`) | `13.8.1.7` `#0` p50 ms (TFLOP/s) | `13.8.1.7` best (`#idx`, `algo`) | `13.8.1.7` best p50 ms (TFLOP/s) |
+| --- | --- | --- | --- | ---: | --- | ---: | ---: | --- | ---: | --- | ---: |
+| wide-K | `(4096, 4096, 14336)` | BF16 | `algo=70, splitK=-2` | 3.5543 (135.34) | `#2, splitK=1` | 1.4418 (333.65) | 2.47x | `algo=67, splitK=1` | 1.3814 (348.22) | `#2, algo=70` | 1.3045 (368.75) |
+| wide-K | `(4096, 4096, 16384)` | BF16 | `algo=70, splitK=-2` | 4.0388 (136.12) | `#2, splitK=1` | 1.6969 (323.98) | 2.38x | `algo=67, splitK=1` | 1.5881 (346.17) | `#2, algo=70` | 1.5789 (348.18) |
+| wide-K | `(5120, 4096, 17408)` | BF16 | `algo=70, splitK=-2` | 5.3503 (136.47) | `#2, splitK=1` | 2.3245 (314.11) | 2.30x | `algo=67, splitK=1` | 2.1361 (341.81) | `#1, algo=67` | 2.0809 (350.89) |
+| wide-K | `(5376, 4096, 16384)` | BF16 | `algo=70, splitK=-2` | 6.8547 (105.26) | `#3, splitK=1` | 2.2817 (316.24) | 3.00x | `algo=67, splitK=1` | 2.1677 (332.86) | `#1, algo=67` | 1.9741 (365.51) |
+| wide-K | `(5376, 4096, 16384)` | FP32 | `algo=70, splitK=-2` | 7.1065 (101.53) | `#4, splitK=1` | 2.5824 (279.41) | 2.75x | `algo=67, splitK=1` | 2.1105 (341.88) | `#0, algo=67` | 2.1105 (341.88) |
+| wide-K | `(8192, 4096, 28672)` | BF16 | `algo=70, splitK=-2` | 13.9818 (137.62) | `#2, splitK=1` | 6.9792 (275.70) | 2.00x | `algo=67, splitK=1` | 5.9534 (323.20) | `#2, algo=67` | 5.5531 (346.50) |
+| tall-M control | `(32768, 4096, 5376)` | BF16 | `algo=70, splitK=1` | 5.0581 (285.30) | `#5, splitK=-2` | 4.3250 (333.66) | 1.17x | `algo=70, splitK=1` | 4.1043 (351.61) | `#0, algo=70` | 4.1043 (351.61) |
+
 ## Preflight doctor benchmark (12 cases)
 
 Real defects caught: `spark-doctor` caught 7/7 vs naive `MemAvailable` check 0/7.
