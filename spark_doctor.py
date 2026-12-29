@@ -511,7 +511,9 @@ MEASURED_CUBLASLT_NVFP4_BUILDS: dict[str, dict[str, Any]] = {
             "On the same 6 tested wide-K GB10 NVFP4 GEMM cases, libcublasLt.so.13.8.1.7 "
             "(recorded cublasLtGetVersion()=130801) ranked algo=67, splitK=1 first at 323.20-348.22 TFLOP/s "
             "(and algo=70, splitK=1 first at 351.61 TFLOP/s on the tall-M control); another returned "
-            "splitK=1 candidate still beat #0 on 5 of 6 wide-K cases by up to 9.8% (368.75 TFLOP/s)."
+            "splitK=1 candidate still beat #0 on 5 of 6 wide-K cases, gaining up to 9.8% on "
+            "(5376, 4096, 16384) BF16 (332.86 to 365.51 TFLOP/s) and reaching up to 368.75 TFLOP/s "
+            "peak throughput on (4096, 4096, 14336) BF16 (+5.9%)."
         ),
     },
 }

@@ -90,6 +90,14 @@ def test_readme_numbers_match_csv_sources() -> None:
     assert f"{min(c131_ratios):.2f}x" in readme and f"{max(c131_ratios):.2f}x" in readme
     assert f"{min(c138_h0_tf):.2f}" in readme and f"{max(c138_h0_tf):.2f}" in readme
     assert f"{max(c138_best_tf):.2f}" in readme
+    max_rel_row = max(
+        wide_rows,
+        key=lambda r: float(r["v13_8_1_7_top1_p50_ms"]) / float(r["v13_8_1_7_best_p50_ms"]),
+    )
+    max_abs_row = max(wide_rows, key=lambda r: float(r["v13_8_1_7_best_tflops"]))
+    assert (max_rel_row["m"], max_rel_row["k"]) != (max_abs_row["m"], max_abs_row["k"])
+    assert max_rel_row["v13_8_1_7_best_tflops"] in readme
+    assert max_abs_row["v13_8_1_7_best_tflops"] in readme
     assert ctrl_rows[0]["v13_1_1_3_alt_splitk"] == "-2"
     assert f"{float(ctrl_rows[0]['v13_1_1_3_alt_vs_top1_x']):.2f}x" in readme
     assert "13.1.1.3" in readme and "13.8.1.7" in readme
